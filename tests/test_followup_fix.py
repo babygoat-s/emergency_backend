@@ -213,3 +213,13 @@ def test_llm_fill_is_local_only(monkeypatch):
         base_url="https://x.example/v1",
     )
     assert filled is None and sent == []
+
+
+def test_llm_fill_rejects_inferred_consciousness(monkeypatch):
+    # "머리가 아파요"는 의식 확인 답이 아니다 (실제 qwen3.5:4b가 이렇게 채운 사례).
+    turns = [
+        turn(0, "unknown", "머리가 너무 아파요."),
+        turn(1, "unknown", "아니요, 이제는 안 아파요."),
+    ]
+    filled, _ = fill_with(monkeypatch, {"f_1": "yes", "t_1": "0"}, turns, ["consciousness"])
+    assert filled.fields["consciousness"].status == "unknown"

@@ -346,7 +346,8 @@ def plan(turns, state, symptoms, estimates, settings):
             if condition_met(kind, state, settings):
                 label = f"{SYMPTOM_LABEL[code]}·{CONDITION_LABEL[kind]}"
                 groups.append((label, [(field, text)], None))
-    groups += [(TAG_LABEL[tag], TAG_QUESTIONS[tag], None) for tag in tags(turns)]
+    if settings.rag_symptom_tag_questions:
+        groups += [(TAG_LABEL[tag], TAG_QUESTIONS[tag], None) for tag in tags(turns)]
     picked, used = [], set()
     depth = max((len(g[1]) for g in groups), default=0)
     for i in range(depth):

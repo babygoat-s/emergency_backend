@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     # 켜면 범주 선택·Chroma 검색·매뉴얼 질문 경로를 쓰지 않는다.
     rag_symptom_questions: bool = False
     rag_symptom_max_questions: int = 3
+    # [실험] 상황 태그(교통사고·추락 등) 질문. 사용자 결정: 증상 질문만 낸다 -> 기본 꺼짐.
+    rag_symptom_tag_questions: bool = False
     rag_symptom_child_max_age: int = 6
     rag_symptom_fertile_min_age: int = 12
     rag_symptom_fertile_max_age: int = 50

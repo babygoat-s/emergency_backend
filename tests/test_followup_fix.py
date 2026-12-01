@@ -410,8 +410,13 @@ def test_symptom_mode_b_confirm_then_linked_questions():
     assert not engine.recommend([turn(0, "caller", "토해요"), *denied], [], estimates=est).questions
 
 
+def test_symptom_mode_tags_off_by_default():
+    caller = [turn(0, "caller", "차에 치였어요")]
+    assert not symptom_engine().recommend(caller, []).questions
+
+
 def test_symptom_mode_tags_only_from_caller_words():
-    engine = symptom_engine()
+    engine = symptom_engine(rag_symptom_tag_questions=True)
     caller = [turn(0, "caller", "차에 치였어요")]
     assert "trapped" in {q.field for q in engine.recommend(caller, []).questions}
     operator = [turn(0, "operator", "교통사고예요?"), turn(1, "caller", "아니요 그냥 아파요")]

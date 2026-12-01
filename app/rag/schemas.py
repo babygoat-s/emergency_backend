@@ -112,7 +112,7 @@ class RagResult(RagModel):
     retry_after_seconds: float = 0
     llm_model: str | None = None
     # [실험] "rule"이면 질문을 규칙+질문지 문장 틀로 골랐다는 뜻(LLM 다듬기 없음).
-    question_source: Literal["llm", "rule"] = "llm"
+    question_source: Literal["llm", "rule", "symptom"] = "llm"
     _candidates: list[Recommendation] = PrivateAttr(default_factory=list)
 
     def for_client(self):
@@ -132,13 +132,15 @@ class RagResult(RagModel):
             and self.llm_status not in {"not_requested", "pending"}
             and bool(self.questions)
         )
-        rule_only = self.question_source == "rule"
+        rule_only = self.question_source in {"rule", "symptom"}
         if fallback or rule_only:
             questions = list(self.questions)
         message = self.message
         if not self.requires_immediate_operator_review and self.status != "index_unavailable":
             if self.questions_status == "not_needed":
                 message = "추가로 확인할 후속 질문이 없습니다."
+            elif self.question_source == "symptom":
+                message = "증상과 상황으로 고른 질문입니다. 판정이 아니며 상담원이 확인해 주세요."
             elif rule_only:
                 message = (
                     "매뉴얼 기준과 대화 내용으로 고른 질문입니다. "

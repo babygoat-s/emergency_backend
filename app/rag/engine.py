@@ -22,6 +22,7 @@ from app.rag.schemas import (
     RagResult,
     Recommendation,
     Reference,
+    Source,
 )
 from app.rag.state import update_state
 from app.rag.store import ManualStore
@@ -156,6 +157,8 @@ class RagEngine:
     def recommend(
         self, turns, symptoms=(), previous=None, *, semantic=True, state=None, estimates=()
     ):
+        if self.settings.rag_symptom_questions:
+            return self.symptom_recommend(turns, symptoms, previous, state, estimates)
         try:
             store = self.store()
         except (OSError, ValueError, ImportError, KeyError):
@@ -390,6 +393,84 @@ class RagEngine:
             result.summary_provider = "disabled"
         return result
 
+    def symptom_recommend(self, turns, symptoms, previous, state, estimates):
+        """[실험] 증상 연계 질문 + 상황 태그. 매뉴얼 범주·검색·질문 경로는 쓰지 않는다."""
+        from app.rag.symptom_mode import SYMPTOM_LABEL, plan
+
+        rule_state = update_state(turns, [])
+        state = state or update_state(turns, [], previous)
+        if symptoms and state.fields.get("chief_complaint", Observation()).status == "unknown":
+            state.fields["chief_complaint"] = Observation(
+                status="confirmed",
+                value=", ".join(symptom.label for symptom in symptoms),
+                origin="symptom_model",
+            )
+        urgent = any(
+            rule_state.fields.get(field, Observation()).status == "uncertain"
+            or rule_state.fields.get(field, Observation()).value == "absent"
+            for field in ("consciousness", "breathing")
+        )
+        alerts = []
+        if urgent:
+            try:
+                intro = next(
+                    c
+                    for c in self.store().chunks
+                    if c.kind == "procedure" and c.source.protocol_id == "INTRO"
+                )
+                line = next(x for x in intro.text.splitlines() if x.startswith("의식이 없"))
+                alerts.append(Reference(text=line, source=intro.source))
+            except (OSError, ValueError, ImportError, KeyError, StopIteration):
+                pass
+        picked = [] if urgent else plan(turns, state, symptoms, estimates, self.settings)
+        sheet = Source(
+            document_id="symptom_sheet",
+            document_name="증상 연계 질문 세트(실험 초안)",
+            sha256="-",
+            pdf_page=1,
+            protocol_id="SHEET",
+        )
+        questions = [
+            Recommendation(
+                question=text,
+                reason=reason,
+                related_symptom=group,
+                priority=3,
+                source=sheet.model_copy(update={"question_id": f"SHEET:{group}:{field}"}),
+                source_excerpt=text,
+                field=field,
+            )
+            for group, field, text, reason in picked
+        ]
+        limit = self.settings.rag_symptom_max_questions
+        if urgent:
+            message = (
+                "즉시 상담원 확인이 필요한 원문 위험 조건입니다. "
+                "질문 응답이나 AI 처리를 기다리며 출동지령·응급처치 안내 절차를 지연시키지 마세요."
+            )
+        elif questions:
+            message = "증상과 상황으로 고른 질문입니다. 판정이 아니며 상담원이 확인해 주세요."
+        else:
+            message = "지금 증상·상황으로 더 물을 질문이 없습니다."
+        result = RagResult(
+            status="ready" if questions else "insufficient_evidence",
+            state=state,
+            questions=questions[:limit],
+            safety_alerts=alerts,
+            requires_immediate_operator_review=urgent,
+            message=message,
+            retrieval={
+                "mode": "symptom_sheet",
+                "symptoms": [SYMPTOM_LABEL.get(s.code, s.label) for s in symptoms],
+            },
+            question_source="symptom",
+        )
+        result._candidates = questions
+        if self.settings.rag_llm_provider == "disabled":
+            result.llm_status = "disabled"
+            result.summary_provider = "disabled"
+        return result
+
     def question_context(self, result):
         candidates = result._candidates or result.questions
         fields = {q.field for q in candidates}
@@ -427,7 +508,9 @@ class RagEngine:
         return context, sources
 
     async def refine(self, turns, result, symptoms=(), *, mode="combined", estimates=()):
-        if self.settings.rag_rule_questions and mode != "summary":
+        if (
+            self.settings.rag_rule_questions or self.settings.rag_symptom_questions
+        ) and mode != "summary":
             return await self.rule_questions(turns, result, symptoms, mode, estimates)
         if self.settings.rag_llm_provider == "disabled":
             from starlette.concurrency import run_in_threadpool
@@ -633,7 +716,8 @@ class RagEngine:
                 state=state,
                 estimates=estimates,
             )
-        rule.question_source = "rule"
+        if rule.question_source != "symptom":
+            rule.question_source = "rule"
         rule.questions_status = "completed" if rule.questions else "not_needed"
         if mode == "questions":
             rule.summary_provider = "pending"

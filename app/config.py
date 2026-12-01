@@ -68,6 +68,13 @@ class Settings(BaseSettings):
     rag_hide_intro_questions: bool = False
     # [실험] 규칙이 못 읽은 답만 로컬 LLM에 예/아니오/모름으로 묻는다(비교 버전).
     rag_llm_answer_check: bool = False
+    # [실험] 증상 연계 질문 + 상황 태그 모드.
+    # 켜면 범주 선택·Chroma 검색·매뉴얼 질문 경로를 쓰지 않는다.
+    rag_symptom_questions: bool = False
+    rag_symptom_max_questions: int = 3
+    rag_symptom_child_max_age: int = 6
+    rag_symptom_fertile_min_age: int = 12
+    rag_symptom_fertile_max_age: int = 50
     rag_llm_state_fill: bool = False  # [실험] LLM으로 미확인 상태표 칸 채우기 (로컬 LLM만)
     rag_llm_timeout_seconds: float = Field(default=20, gt=0, le=120)
     rag_llm_attempt_timeout_seconds: float = Field(default=10, gt=0, le=60)

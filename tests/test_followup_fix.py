@@ -355,3 +355,86 @@ def test_answer_check_is_local_only():
         rag_llm_base_url="https://example.com/v1",
     )
     assert not AnswerChecker(remote).usable()
+
+
+# --- 증상 연계 질문 + 상황 태그 모드 ---
+
+
+def symptom_engine(**update):
+    return RagEngine(Settings(_env_file=None, rag_symptom_questions=True, **update))
+
+
+def sym(code, label="x"):
+    return Symptom(code=code, label=label, score=1.0)
+
+
+def test_symptom_mode_uses_linked_questions_without_manual_store():
+    engine = symptom_engine()
+    engine._store = None
+    engine.store = lambda: (_ for _ in ()).throw(AssertionError("매뉴얼 경로를 쓰면 안 된다"))
+    turns = [turn(0, "caller", "아이가 열이 나요")]
+    result = engine.recommend(turns, [sym("fever", "고열")]).for_client()
+    assert result.question_source == "symptom"
+    assert result.retrieval["mode"] == "symptom_sheet"
+    assert [q.field for q in result.questions][:2] == ["fever_temp", "fever_danger"]
+    assert {"location", "callback", "consciousness", "breathing"}.isdisjoint(
+        q.field for q in result.questions
+    )
+
+
+def test_symptom_mode_skips_answered_and_asked_fields():
+    engine = symptom_engine()
+    turns = [
+        turn(0, "caller", "아이가 열이 39도까지 나요"),
+        turn(1, "operator", "언제부터요?"),
+        turn(2, "caller", "어제부터요"),
+    ]
+    fields = [q.field for q in engine.recommend(turns, [sym("fever")]).questions]
+    assert "fever_temp" not in fields and "onset" not in fields
+    assert "fever_danger" in fields
+
+
+def test_symptom_mode_b_confirm_then_linked_questions():
+    engine = symptom_engine()
+    est = [sym("abdominal_pain")]
+    first = engine.recommend([turn(0, "caller", "엄마가 토하세요")], [], estimates=est)
+    assert [q.field for q in first.questions] == ["confirm:abdominal_pain"]
+    turns = [
+        turn(0, "caller", "엄마가 토하세요"),
+        turn(1, "operator", "혹시 배도 아프세요?"),
+        turn(2, "caller", "네 배가 아프대요"),
+    ]
+    after = engine.recommend(turns, [], estimates=est)
+    assert "gi_bleeding" in {q.field for q in after.questions}
+    denied = [turn(1, "operator", "혹시 배도 아프세요?"), turn(2, "caller", "아니요")]
+    assert not engine.recommend([turn(0, "caller", "토해요"), *denied], [], estimates=est).questions
+
+
+def test_symptom_mode_tags_only_from_caller_words():
+    engine = symptom_engine()
+    caller = [turn(0, "caller", "차에 치였어요")]
+    assert "trapped" in {q.field for q in engine.recommend(caller, []).questions}
+    operator = [turn(0, "operator", "교통사고예요?"), turn(1, "caller", "아니요 그냥 아파요")]
+    assert not engine.recommend(operator, []).questions
+    apartment = [turn(0, "caller", "여기 한양수자인 앞이에요")]
+    assert not engine.recommend(apartment, []).questions
+
+
+def test_symptom_mode_conditional_needs_state_values():
+    engine = symptom_engine()
+    pain = [sym("abdominal_pain")]
+    plain = [turn(0, "caller", "배가 아파요")]
+    assert "pregnancy_possible" not in {q.field for q in engine.recommend(plain, pain)._candidates}
+    woman = [turn(0, "caller", "제가 서른 살 여자인데 배가 아파요")]
+    state = update_state(woman, [])
+    state.fields["age"].status, state.fields["age"].value = "confirmed", "30"
+    state.fields["sex"].status, state.fields["sex"].value = "confirmed", "female"
+    fields = {q.field for q in engine.recommend(woman, pain, state=state)._candidates}
+    assert "pregnancy_possible" in fields
+
+
+def test_symptom_mode_urgent_keeps_alert_and_no_questions():
+    engine = symptom_engine()
+    turns = [turn(0, "caller", "아빠가 쓰러졌는데 의식이 없어요")]
+    result = engine.recommend(turns, [])
+    assert result.requires_immediate_operator_review and not result.questions

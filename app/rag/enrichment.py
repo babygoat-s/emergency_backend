@@ -64,7 +64,37 @@ def numbers_supported(text: str, evidence: str) -> bool:
         value = re.sub(r"코로나\s*-?\s*19", "코로나", value)  # [실험] 병명 속 숫자
         return set(re.findall(r"\d+(?:[.]\d+)?", value))
 
-    return values(text) <= values(evidence)
+    return values(text) <= values(evidence) | korean_numbers(evidence)
+
+
+# [실험] 신고자가 "아홉살", "구십이 세", "삼십팔 도"처럼 한글로 말한 숫자를 근거로 인정한다.
+# 요약의 "9세"가 근거 없는 숫자로 막혀 요약 전체가 버려졌다(Dev). 근거 쪽에만 더하므로
+# 요약에 지어낸 숫자는 여전히 막힌다. 짧아서 다른 뜻과 헷갈리는 말은 단위가 붙을 때만 읽는다.
+NATIVE_TENS = {"열": 10, "스물": 20, "스무": 20, "서른": 30, "마흔": 40, "쉰": 50,
+               "예순": 60, "일흔": 70, "여든": 80, "아흔": 90}
+NATIVE_ONES = {"하나": 1, "한": 1, "둘": 2, "두": 2, "셋": 3, "세": 3, "석": 3, "넷": 4,
+               "네": 4, "넉": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9}
+SINO = {"일": 1, "이": 2, "삼": 3, "사": 4, "오": 5, "육": 6, "륙": 6, "칠": 7, "팔": 8, "구": 9}
+COUNTER = r"\s*(?:살|세|시간|시|분|번|명|개|층|도|달|개월|주|일|년|대|알|병|미터|키로|킬로)"
+NATIVE_RE = re.compile(
+    "(" + "|".join(sorted(NATIVE_TENS, key=len, reverse=True)) + ")?\\s*("
+    + "|".join(sorted(NATIVE_ONES, key=len, reverse=True)) + ")?(?=" + COUNTER + ")"
+)
+SINO_RE = re.compile(r"([일이삼사오육륙칠팔구]?)십([일이삼사오육륙칠팔구]?)(?=" + COUNTER + ")")
+# "오륙십대"처럼 두 십의 자리를 붙여 말한 경우
+SINO_PAIR_RE = re.compile(r"([일이삼사오육륙칠팔구])([일이삼사오육륙칠팔구])십(?=" + COUNTER + ")")
+
+
+def korean_numbers(text: str) -> set[str]:
+    found = set()
+    for tens, ones in NATIVE_RE.findall(text):
+        if tens or ones:
+            found.add(str(NATIVE_TENS.get(tens, 0) + NATIVE_ONES.get(ones, 0)))
+    for head, tail in SINO_RE.findall(text):
+        found.add(str(SINO.get(head, 1) * 10 + SINO.get(tail, 0)))
+    for first, second in SINO_PAIR_RE.findall(text):
+        found.update({str(SINO[first] * 10), str(SINO[second] * 10)})
+    return found
 
 
 def report_statements(text: str, speaker: str) -> list[str]:
@@ -100,7 +130,9 @@ def valid_quotes(quotes, turns) -> bool:
 
 # [실험] 작은 모델이 요약 끝에 "(근거: u1, u3)"처럼 발화 ID를 적어, 그 숫자 때문에
 # 요약이 버려졌다(Dev 20건 중 1건). 화면에도 필요 없는 부분이라 검사 전에 지운다.
-EVIDENCE_NOTE = re.compile(r"\s*[(\[]\s*(?:근거|출처|발화|참고)\s*[:：]?[^)\]]*[)\]]")
+EVIDENCE_NOTE = re.compile(
+    r"\s*[(\[]\s*(?:(?:근거|출처|발화|참고)\s*[:：]?[^)\]]*|u\d+(?:\s*,\s*u\d+)*)\s*[)\]]"
+)
 
 
 def supported_summary(patch: Extraction, turns) -> str | None:

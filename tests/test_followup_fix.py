@@ -438,3 +438,21 @@ def test_symptom_mode_urgent_keeps_alert_and_no_questions():
     turns = [turn(0, "caller", "아빠가 쓰러졌는데 의식이 없어요")]
     result = engine.recommend(turns, [])
     assert result.requires_immediate_operator_review and not result.questions
+
+
+def test_summary_numbers_accept_korean_spoken_numbers():
+    from app.rag.enrichment import numbers_supported
+
+    assert numbers_supported("9세 아이", "아홉살 이요")
+    assert numbers_supported("92세 어머니", "구십이 세 어머니예요")
+    assert numbers_supported("50~60대 남성", "오륙십대 남자분이요")
+    assert numbers_supported("119를 신고함", "아파요")
+    assert not numbers_supported("40도 고열", "삼십팔 도예요")  # 지어낸 숫자는 막는다
+
+
+def test_summary_drops_turn_id_notes():
+    from app.rag.enrichment import EVIDENCE_NOTE
+
+    assert EVIDENCE_NOTE.sub("", "머리가 아프다. (u5, u29, u31)") == "머리가 아프다."
+    assert EVIDENCE_NOTE.sub("", "열상. (근거: u1, u3)") == "열상."
+    assert EVIDENCE_NOTE.sub("", "혈압 (200) 유지") == "혈압 (200) 유지"

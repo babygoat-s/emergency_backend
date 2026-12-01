@@ -148,9 +148,11 @@ def compact_request(payload):
         turns = turns[-6:]
     properties = {}
     if payload["task"] != "rewrite_questions_only":
+        # 근거 발화 ID를 먼저 고르게 한다. 요약 뒤에 두면 작은 모델이 공백만 이어 쓰다
+        # 출력 한도에서 잘리는 경우가 있었다(qwen3.5:4b, 생각 모드 꺼짐 상태에서 확인).
         properties.update(
-            summary={"type": "string", "minLength": 1, "maxLength": 110},
             summary_turn={"type": "string", "enum": evidence_ids},
+            summary={"type": "string", "minLength": 1, "maxLength": 110},
         )
     for key in candidates:
         properties[key] = {"type": "string", "maxLength": 70}

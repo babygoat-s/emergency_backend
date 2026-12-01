@@ -58,8 +58,8 @@ class Settings(BaseSettings):
     rag_llm_api_key: SecretStr = SecretStr("")
     rag_llm_base_url: str = "http://127.0.0.1:11434/v1"
     rag_llm_reasoning_effort: Literal["", "none"] = ""
-    # compact 요청의 출력 한도. 320이면 요약 JSON이 잘리는 경우가 있었다.
-    rag_llm_max_tokens: int = 800
+    # compact 요청의 출력 한도. 잘림 원인은 한도가 아니라 필드 순서였다(llm.py 참고).
+    rag_llm_max_tokens: int = 320
     rag_llm_compact_request: bool = False
     # [실험] 실시간 후속 질문은 규칙+질문지 문장 틀로만 고른다. LLM은 요약에만 쓴다.
     rag_rule_questions: bool = False

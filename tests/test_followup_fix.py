@@ -416,7 +416,7 @@ def test_symptom_mode_tags_only_from_caller_words():
     assert "trapped" in {q.field for q in engine.recommend(caller, []).questions}
     operator = [turn(0, "operator", "교통사고예요?"), turn(1, "caller", "아니요 그냥 아파요")]
     assert not engine.recommend(operator, []).questions
-    apartment = [turn(0, "caller", "여기 한양수자인 앞이에요")]
+    apartment = [turn(0, "caller", "여기 해양수산부 건물 앞이에요")]
     assert not engine.recommend(apartment, []).questions
 
 

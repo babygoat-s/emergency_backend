@@ -365,6 +365,8 @@ class RagEngine:
             review_count=store.manifest["review_items"],
         )
         result._candidates = selected
+        if self.settings.rag_rule_questions:
+            result.question_source = "rule"
         if self.settings.rag_llm_provider == "disabled":
             result.llm_status = "disabled"
             result.summary_provider = "disabled"

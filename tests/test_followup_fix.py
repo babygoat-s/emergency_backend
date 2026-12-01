@@ -278,3 +278,10 @@ def test_rule_mode_combined_asks_llm_for_summary_only(real_engine):
     result = asyncio.run(engine.refine(turns, base)).for_client()
     assert calls == [{"summary_only": True}]
     assert result.summary == "두통 신고." and result.questions
+
+
+def test_rule_mode_recommend_without_llm_is_shown(real_engine):
+    engine = rule_engine(real_engine)
+    turns = [turn(0, "caller", "엄마가 머리가 너무 아프대요")]
+    shown = engine.recommend(turns, semantic=False).for_client()
+    assert shown.questions and "판정이 아니며" in shown.message

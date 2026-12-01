@@ -149,11 +149,16 @@ CHIEF_WORDS = re.compile(
     r"|넘어|경련|발작|기운이|힘이\s*없|못\s*일어|못\s*움직|의식|화상|찢어|부었|설사|기침|가슴이"
     r"|배가"
     r"|머리가|호흡|마비|저려|떨어졌|사고|베였|찔렸|물렸|발진|두드러기|출혈|체했|구토|이상해|안\s*좋"
+    r"|혈압이|혈당이"
 )
 CHIEF_NEGATION = re.compile(r"(?:안|않|없)(?:아요|어요|고|는데|습니다)?\s*$|아프지\s*않|안\s*아")
 ADDRESS = re.compile(
-    r"[가-힣]+(?:동|구|로|길)\s*\d|\d+\s*(?:층|호|번지|단지)|아파트|빌라|오피스텔"
-    r"|[가-힣]{2,}(?:동|역|로|길)(?:인데|이에요|예요|입니다|이요|이거든요|[.,]|$|\s*앞)"
+    r"[가-힣]+(?:동|구|로|길)\s*\d|\d+\s*(?:층|호|번지|단지)|아파트|빌라|오피스텔|고시원"
+    r"|[가-힣]{2,}\s*\d+\s*동(?:$|[.,\s])"
+    r"|[가-힣]{2,}\d*(?:동|역|로|길|가)(?:인데|이고|이에요|예요|입니다|이요|이거든요|[.,]|$|\s*앞)"
+    r"|[가-힣]{2,}역\s*\d+\s*번|\d+\s*번\s*출구|[가-힣]{1,4}구(?:인데|예요|이에요|요)"
+    r"|[가-힣]{2,}(?:하우스|타워|맨션|시장|센터|학교|병원|마트|공원|빌딩|교회|호텔)"
+    r"(?:인데|이에요|예요|입니다|이요|\s*앞|\s*안)"
 )
 # 스스로 말한 내용으로 채워도 되는 칸: (허용 값, 같은 구절에 함께 있어야 하는 단서)
 SPONTANEOUS = {
@@ -319,7 +324,18 @@ def update_state(
                 pending_turns_left = 2
             continue
         # Questions and quoted instructions are never treated as patient answers.
-        if "?" in text or re.search(r"습니까|인가요|나요$", text):
+        if turn.speaker == "caller":
+            # [실험] 신고자 발화는 끝에 붙은 요청("와주시겠어요?")만 빼고 나머지는 읽는다.
+            text = " ".join(
+                part
+                for part in re.split(r"(?<=[.?!？])\s+", text)
+                if not re.search(r"[?？]|습니까|인가요|나요$", part)
+                # "어지러워서 ... 와주실 수 있을까요?"처럼 이유를 말한 요청은 읽는다.
+                or re.search(r"(?:는데|어서|아서|해서|워서|가지고|갖고|그런데)\s", part)
+            ).strip()
+            if not text:
+                continue
+        elif "?" in text or re.search(r"습니까|인가요|나요$", text):
             continue
         current = bool(re.search(r"지금|현재|이제|정정|아니고", text))
 
@@ -392,6 +408,11 @@ def update_state(
             for protocol, aliases in PROTOCOL_ALIASES.items():
                 if any(alias in clause for alias in aliases):
                     if protocol == "P12" and re.search(r"쓰러질|실신할|잃을\s*뻔|잃지", clause):
+                        continue
+                    # [실험] 위경련·근육 경련은 경련/발작(P05)이 아니다.
+                    if protocol == "P05" and not re.search(
+                        r"(?<!위)(?<!근육)(?<!근육\s)(?<!다리)(?<!다리\s)경련|발작", clause
+                    ):
                         continue
                     if not re.search(r"안 아|없|아니|안 해|하지 않|아프지(?:는)?\s*않", clause):
                         protocols.add(protocol)

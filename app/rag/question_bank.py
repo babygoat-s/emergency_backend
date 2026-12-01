@@ -136,6 +136,9 @@ def matches_question_focus(field, text):
 
 
 def contextual_question(question, field, state):
+    if field == "breathing" and state.fields.get(field, Observation()).value == "present":
+        # [실험] "숨은 쉰다"는 답만 있을 때: 매뉴얼은 '정상 호흡'을 따로 묻는다.
+        return "숨은 쉰다고 하셨는데, 평소처럼 편하게 쉬세요? 헐떡이거나 숨차 하지는 않아요?"
     if field != "consciousness" or re.search(r"쓰러|실신|의식을 잃", question):
         return question
     collapse = state.fields.get("protocol:P12", Observation())

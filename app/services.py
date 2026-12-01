@@ -140,7 +140,7 @@ class AnalysisService:
             models.append(self.classifier)
         if isinstance(self.diarizer, Wav2Vec2Diarizer):
             models.append(self.diarizer)
-        if self.symptom_estimator and self.settings.rag_llm_provider != "disabled":
+        if self.estimates_enabled():
             models.append(self.symptom_estimator)
         if (
             self.settings.realtime_review_enabled
@@ -321,8 +321,14 @@ class AnalysisService:
             ]
         return [Turn(id="0", text=result.transcript.text)] if result.transcript.text else []
 
+    def estimates_enabled(self):
+        # [실험] 규칙 질문 모드에서는 LLM 설정과 관계없이 B(추정 모델) 질문을 쓴다.
+        return self.symptom_estimator is not None and (
+            self.settings.rag_rule_questions or self.settings.rag_llm_provider != "disabled"
+        )
+
     async def estimate_question_symptoms(self, turns, *, window_cache=None):
-        if self.symptom_estimator is None or self.settings.rag_llm_provider == "disabled":
+        if not self.estimates_enabled():
             return []
         text = reported_text(turns)
         if not text:
@@ -336,7 +342,7 @@ class AnalysisService:
             return []
 
     async def text_question_symptoms(self, turns):
-        if self.symptom_estimator is None or self.settings.rag_llm_provider == "disabled":
+        if not self.estimates_enabled():
             return [], []
         text = reported_text(turns)
         if not text:

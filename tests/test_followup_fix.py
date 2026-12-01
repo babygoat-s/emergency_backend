@@ -223,3 +223,58 @@ def test_llm_fill_rejects_inferred_consciousness(monkeypatch):
     ]
     filled, _ = fill_with(monkeypatch, {"f_1": "yes", "t_1": "0"}, turns, ["consciousness"])
     assert filled.fields["consciousness"].status == "unknown"
+
+
+# --- 규칙 질문 모드: 실시간 질문에 LLM을 쓰지 않는다 ---
+
+
+def rule_engine(real_engine):
+    settings = Settings(
+        _env_file=None,
+        rag_llm_provider="openai_compatible",
+        rag_llm_base_url="http://127.0.0.1:11434/v1",
+        rag_llm_compact_request=True,
+        rag_rule_questions=True,
+    )
+    engine = RagEngine(settings)
+    engine._store = real_engine.store()
+    return engine
+
+
+def test_rule_mode_questions_skip_llm(real_engine):
+    import asyncio
+    from types import SimpleNamespace
+
+    engine = rule_engine(real_engine)
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("실시간 질문 경로에서 LLM을 부르면 안 된다")
+
+    engine._llm = SimpleNamespace(enrich=forbidden, fill_state=forbidden)
+    turns = [turn(0, "caller", "엄마가 머리가 너무 아프대요")]
+    base = engine.recommend(turns, semantic=False)
+    result = asyncio.run(engine.refine(turns, base, mode="questions")).for_client()
+    assert result.question_source == "rule" and result.questions
+    assert all(q.selection_origin == "developer_rule" for q in result.questions)
+    assert any(q.criteria for q in result.questions)
+
+
+def test_rule_mode_combined_asks_llm_for_summary_only(real_engine):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.rag.enrichment import Enrichment
+
+    engine = rule_engine(real_engine)
+    calls = []
+
+    async def enrich(turns, result, context=None, **options):
+        calls.append(options)
+        return Enrichment(state=result.state, status="completed", summary="두통 신고.")
+
+    engine._llm = SimpleNamespace(enrich=enrich)
+    turns = [turn(0, "caller", "엄마가 머리가 너무 아프대요")]
+    base = engine.recommend(turns, semantic=False)
+    result = asyncio.run(engine.refine(turns, base)).for_client()
+    assert calls == [{"summary_only": True}]
+    assert result.summary == "두통 신고." and result.questions

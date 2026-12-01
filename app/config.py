@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     rag_llm_base_url: str = "http://127.0.0.1:11434/v1"
     rag_llm_reasoning_effort: Literal["", "none"] = ""
     rag_llm_compact_request: bool = False
+    # [실험] 실시간 후속 질문은 규칙+질문지 문장 틀로만 고른다. LLM은 요약에만 쓴다.
+    rag_rule_questions: bool = False
     rag_llm_state_fill: bool = False  # [실험] LLM으로 미확인 상태표 칸 채우기 (로컬 LLM만)
     rag_llm_timeout_seconds: float = Field(default=20, gt=0, le=120)
     rag_llm_attempt_timeout_seconds: float = Field(default=10, gt=0, le=60)

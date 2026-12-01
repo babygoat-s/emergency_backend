@@ -407,6 +407,8 @@ class RagEngine:
         return context, sources
 
     async def refine(self, turns, result, symptoms=(), *, mode="combined", estimates=()):
+        if self.settings.rag_rule_questions and mode != "summary":
+            return await self.rule_questions(turns, result, symptoms, mode, estimates)
         if self.settings.rag_llm_provider == "disabled":
             from starlette.concurrency import run_in_threadpool
 
@@ -590,6 +592,33 @@ class RagEngine:
             else:
                 apply_drafts(repaired.questions, missing, repair_context, repair_sources)
         return refined
+
+    async def rule_questions(self, turns, result, symptoms, mode, estimates):
+        """[실험] 실시간 질문은 LLM 없이 규칙으로. combined면 요약만 LLM에 따로 요청한다."""
+        from starlette.concurrency import run_in_threadpool
+
+        rule = result
+        if result.status != "index_unavailable" and not result.requires_immediate_operator_review:
+            rule = await run_in_threadpool(
+                self.recommend,
+                turns,
+                symptoms,
+                state=result.state.model_copy(deep=True),
+                estimates=estimates,
+            )
+        rule.question_source = "rule"
+        rule.questions_status = "completed" if rule.questions else "not_needed"
+        if mode == "questions":
+            rule.summary_provider = "pending"
+            return rule
+        summary = await self.refine(turns, rule, symptoms, mode="summary")
+        rule.summary = summary.summary
+        rule.summary_provider = summary.summary_provider
+        rule.llm_status = summary.llm_status
+        rule.llm_error_code = summary.llm_error_code
+        rule.llm_model = summary.llm_model
+        rule.retry_after_seconds = summary.retry_after_seconds
+        return rule
 
     async def close(self):
         if self._llm is not None:

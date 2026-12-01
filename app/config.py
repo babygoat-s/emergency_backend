@@ -58,9 +58,16 @@ class Settings(BaseSettings):
     rag_llm_api_key: SecretStr = SecretStr("")
     rag_llm_base_url: str = "http://127.0.0.1:11434/v1"
     rag_llm_reasoning_effort: Literal["", "none"] = ""
+    # compact 요청의 출력 한도. 320이면 요약 JSON이 잘리는 경우가 있었다.
+    rag_llm_max_tokens: int = 800
     rag_llm_compact_request: bool = False
     # [실험] 실시간 후속 질문은 규칙+질문지 문장 틀로만 고른다. LLM은 요약에만 쓴다.
     rag_rule_questions: bool = False
+    # [실험] 위치·회신번호는 추천 질문에서 빼고 화면에 확인 상태로만 보인다.
+    # 나이는 나이 조건이 붙은 매뉴얼 질문이 있을 때만 추천한다.
+    rag_hide_intro_questions: bool = False
+    # [실험] 규칙이 못 읽은 답만 로컬 LLM에 예/아니오/모름으로 묻는다(비교 버전).
+    rag_llm_answer_check: bool = False
     rag_llm_state_fill: bool = False  # [실험] LLM으로 미확인 상태표 칸 채우기 (로컬 LLM만)
     rag_llm_timeout_seconds: float = Field(default=20, gt=0, le=120)
     rag_llm_attempt_timeout_seconds: float = Field(default=10, gt=0, le=60)

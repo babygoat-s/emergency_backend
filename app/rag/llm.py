@@ -532,7 +532,7 @@ class RagLLM:
             request_body["reasoning_effort"] = self.settings.rag_llm_reasoning_effort
         if self.settings.rag_llm_compact_request:
             request_body["temperature"] = 0
-            request_body["max_tokens"] = 320
+            request_body["max_tokens"] = self.settings.rag_llm_max_tokens
         async with httpx.AsyncClient(
             timeout=self.settings.rag_llm_timeout_seconds, trust_env=False
         ) as client:

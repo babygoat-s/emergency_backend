@@ -51,7 +51,12 @@ class Observation(RagModel):
     evidence: str | None = Field(default=None, max_length=1000)
     turn_id: str | None = None
     origin: Literal[
-        "dialogue_rule", "llm_extraction", "symptom_model", "semantic_retrieval", "operator"
+        "dialogue_rule",
+        "llm_extraction",
+        "llm_answer_check",
+        "symptom_model",
+        "semantic_retrieval",
+        "operator",
     ] = "dialogue_rule"
 
 

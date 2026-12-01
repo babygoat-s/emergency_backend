@@ -29,6 +29,19 @@ from app.rag.store import ManualStore
 logger = logging.getLogger(__name__)
 
 
+def age_conditioned(store, protocols, bindings, state):
+    """나이 조건(예: 12세 이상)이 붙은 질문이 활성 프로토콜에 있는지."""
+    for chunk in store.questions:
+        if chunk.source.protocol_id not in protocols:
+            continue
+        binding = active_binding(
+            chunk, store.questions, bindings.get(chunk.source.question_id), state
+        )
+        if any(c.get("field") == "age" for c in binding["conditions"]):
+            return True
+    return False
+
+
 def conditions_met(binding, state):
     for condition in binding["conditions"]:
         if "any_fields" in condition:
@@ -230,6 +243,10 @@ class RagEngine:
             if question.source.protocol_id in protocols:
                 state.fields.setdefault(field_for(question), Observation())
         bindings = store.bindings
+        hide_intro = self.settings.rag_hide_intro_questions
+        hidden = {"location", "callback"} if hide_intro else set()
+        if hide_intro and not age_conditioned(store, protocols, bindings, state):
+            hidden.add("age")
         candidates = []
         for chunk in store.questions:
             if chunk.source.protocol_id not in {"INTRO", *protocols}:
@@ -239,6 +256,7 @@ class RagEngine:
             )
             if (
                 binding["review_reasons"]
+                or binding["field"] in hidden
                 or (urgent and binding["field"] not in {"location", "callback"})
                 or not relevant_question(chunk, binding, state)
                 or not conditions_met(binding, state)
@@ -601,11 +619,18 @@ class RagEngine:
 
         rule = result
         if result.status != "index_unavailable" and not result.requires_immediate_operator_review:
+            state = result.state.model_copy(deep=True)
+            if self.settings.rag_llm_answer_check and mode != "summary":
+                # 규칙 질문은 이미 화면에 나갔다. LLM은 못 읽은 답만 뒤에서 고친다.
+                from app.rag.answer_check import AnswerChecker
+
+                fixes = await AnswerChecker(self.settings).corrections(turns, state)
+                state.fields.update(fixes)
             rule = await run_in_threadpool(
                 self.recommend,
                 turns,
                 symptoms,
-                state=result.state.model_copy(deep=True),
+                state=state,
                 estimates=estimates,
             )
         rule.question_source = "rule"

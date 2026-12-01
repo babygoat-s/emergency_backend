@@ -285,3 +285,73 @@ def test_rule_mode_recommend_without_llm_is_shown(real_engine):
     turns = [turn(0, "caller", "엄마가 머리가 너무 아프대요")]
     shown = engine.recommend(turns, semantic=False).for_client()
     assert shown.questions and "판정이 아니며" in shown.message
+
+
+# --- 위치·회신번호는 상태로만, 나이는 나이 조건 질문이 있을 때만 ---
+
+
+def hide_engine(real_engine):
+    engine = RagEngine(Settings(_env_file=None, rag_hide_intro_questions=True))
+    engine._store = real_engine.store()
+    return engine
+
+
+def test_hidden_intro_fields_are_not_recommended(real_engine):
+    engine = hide_engine(real_engine)
+    turns = [turn(0, "caller", "엄마가 머리가 너무 아프대요")]
+    result = engine.recommend(turns, semantic=False)
+    assert {"location", "callback"}.isdisjoint(q.field for q in result._candidates or [])
+    assert {"location", "callback"}.isdisjoint(q.field for q in result.questions)
+
+
+def test_age_only_with_age_conditioned_question(real_engine):
+    engine = hide_engine(real_engine)
+    headache = [turn(0, "caller", "엄마가 머리가 너무 아프대요")]
+    belly = [turn(0, "caller", "엄마가 배가 너무 아프대요")]
+    pain = [Symptom(code="abdominal_pain", label="복통", score=1.0)]
+    no_age = engine.recommend(headache, semantic=False)
+    with_age = engine.recommend(belly, pain, semantic=False)
+    assert "age" not in {q.field for q in no_age._candidates or no_age.questions}
+    assert "age" in {q.field for q in with_age._candidates or with_age.questions}
+
+
+# --- 규칙 + LLM 답 판정(비교 버전) ---
+
+
+def test_answer_check_targets_only_rule_missed_answers():
+    from app.rag.answer_check import open_answers
+
+    turns = [
+        turn(0, "operator", "의식은 있으세요?"),
+        turn(1, "caller", "부르니까 고개를 끄덕여요"),
+        turn(2, "operator", "토하셨어요?"),
+        turn(3, "caller", "네 두 번 토했어요"),
+    ]
+    state = update_state(turns, [])
+    targets = {field for field, _, _ in open_answers(turns, state)}
+    assert targets == {"consciousness"}
+
+
+def test_answer_check_requires_real_caller_turn():
+    from app.rag.answer_check import to_observation
+
+    replies = [turn(1, "caller", "부르니까 고개를 끄덕여요")]
+    good = to_observation("consciousness", {"answer": "yes", "turn": 1}, replies)
+    assert good.value == "alert" and good.turn_id == "1"
+    assert to_observation("consciousness", {"answer": "yes", "turn": 2}, replies) is None
+    assert to_observation("consciousness", {"answer": "unknown", "turn": 1}, replies) is None
+    assert to_observation("consciousness", None, replies) is None
+    question = [turn(1, "caller", "의식이요?")]
+    assert to_observation("consciousness", {"answer": "yes", "turn": 1}, question) is None
+
+
+def test_answer_check_is_local_only():
+    from app.rag.answer_check import AnswerChecker
+
+    remote = Settings(
+        _env_file=None,
+        rag_llm_provider="openai_compatible",
+        rag_llm_model="m",
+        rag_llm_base_url="https://example.com/v1",
+    )
+    assert not AnswerChecker(remote).usable()

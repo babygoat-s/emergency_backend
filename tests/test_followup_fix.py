@@ -1,0 +1,135 @@
+"""[실험] 후속 질문 규칙 보강 테스트 (try/followup-fix)."""
+
+import pytest
+
+from app.config import Settings
+from app.rag.engine import RagEngine
+from app.rag.schemas import Turn
+from app.rag.state import update_state
+from app.schemas import Symptom
+
+
+def turn(i, speaker, text):
+    return Turn(id=str(i), speaker=speaker, text=text)
+
+
+@pytest.fixture(scope="module")
+def real_engine():
+    engine = RagEngine(Settings(_env_file=None, rag_llm_provider="disabled"))
+    try:
+        engine.store()
+    except (FileNotFoundError, OSError, ValueError, KeyError):
+        pytest.skip("index supplied PDFs first")
+    return engine
+
+
+# --- 규칙만 (색인 없이) ---
+
+
+def test_paraphrased_question_and_yes_with_detail_confirms_vomiting():
+    turns = [
+        turn(0, "caller", "엄마가 배가 아프대요"),
+        turn(1, "operator", "토하셨어요?"),
+        turn(2, "caller", "네 아까 한 번요"),
+    ]
+    state = update_state(turns, [])
+    assert state.fields["vomiting"].status == "confirmed"
+    assert state.fields["vomiting"].value == "yes"
+
+
+def test_short_no_variant_is_an_answer():
+    turns = [turn(0, "operator", "의식은 또렷하세요?"), turn(1, "caller", "아뇨 좀 멍해요")]
+    state = update_state(turns, [])
+    # 값(no→absent) 대응은 기존 규칙 그대로다. 여기선 답으로 인정되는지만 본다.
+    assert state.fields["consciousness"].status == "confirmed"
+
+
+def test_answer_detail_wins_over_yes_prefix():
+    turns = [turn(0, "operator", "숨은 쉬세요?"), turn(1, "caller", "네, 숨은 잘 쉬어요.")]
+    state = update_state(turns, [])
+    assert state.fields["breathing"].status == "confirmed"
+    assert state.fields["breathing"].value == "normal"
+
+
+def test_bare_yes_to_negative_question_is_not_confirmed():
+    turns = [turn(0, "operator", "토하지는 않았어요?"), turn(1, "caller", "네")]
+    state = update_state(turns, [])
+    assert state.fields["vomiting"].status == "unknown"
+
+
+def test_answer_in_second_caller_turn_is_linked():
+    turns = [
+        turn(0, "operator", "환자분 의식은 있으세요?"),
+        turn(1, "caller", "잠시만요"),
+        turn(2, "caller", "네 대답은 해요"),
+    ]
+    state = update_state(turns, [])
+    assert state.fields["consciousness"].value == "alert"
+
+
+def test_unknown_speaker_question_counts_without_diarizer():
+    turns = [turn(0, "unknown", "의식은 있으세요?"), turn(1, "unknown", "네, 말은 하세요.")]
+    state = update_state(turns, [])
+    assert state.fields["consciousness"].value == "alert"
+
+
+def test_hazard_cue_marks_scene_safety_uncertain():
+    turns = [turn(0, "caller", "칼에 찔렸어요. 찌른 사람이 아직 근처에 있어요.")]
+    state = update_state(turns, [])
+    assert state.fields["scene_safety"].status == "uncertain"
+
+
+# --- 실제 매뉴얼 색인 ---
+
+
+def fields(result):
+    return [q.field for q in result.questions]
+
+
+def test_paraphrased_vomiting_question_is_not_recommended_again(real_engine):
+    turns = [
+        turn(0, "caller", "엄마가 배가 아프대요"),
+        turn(1, "operator", "토하셨어요?"),
+        turn(2, "caller", "네 아까 토했어요"),
+    ]
+    result = real_engine.recommend(turns, semantic=False)
+    assert result.state.fields["vomiting"].value == "yes"
+    assert "vomiting" not in fields(result)
+
+
+def test_symptom_model_vomiting_fills_state(real_engine):
+    turns = [turn(0, "caller", "엄마가 아까부터 계속 올렸어요")]
+    symptoms = [Symptom(code="nausea_vomiting", label="구토·오심", score=0.99)]
+    result = real_engine.recommend(turns, symptoms, semantic=False)
+    fact = result.state.fields["vomiting"]
+    assert (fact.status, fact.value, fact.origin) == ("confirmed", "yes", "symptom_model")
+    assert "vomiting" not in fields(result)
+
+
+def test_dialogue_no_is_not_overwritten_by_symptom_model(real_engine):
+    turns = [turn(0, "operator", "토하셨어요?"), turn(1, "caller", "아뇨 안 토했어요")]
+    symptoms = [Symptom(code="nausea_vomiting", label="구토·오심", score=0.88)]
+    result = real_engine.recommend(turns, symptoms, semantic=False)
+    assert result.state.fields["vomiting"].value == "no"
+
+
+def test_stabbing_report_does_not_put_safety_question_first(real_engine):
+    turns = [
+        turn(0, "caller", "서울역 앞인데요 사람이 칼에 찔렸어요."),
+        turn(1, "operator", "환자분 의식 있으세요?"),
+        turn(2, "caller", "네 의식은 있어요. 피가 많이 나요."),
+    ]
+    result = real_engine.recommend(turns, semantic=False)
+    assert "P26" in result.state.protocol_ids
+    assert "scene_safety" not in fields(result)
+
+
+def test_stabbing_with_hazard_cue_asks_safety(real_engine):
+    turns = [turn(0, "caller", "사람이 칼에 찔렸어요. 찌른 사람이 아직 근처에 있어요.")]
+    result = real_engine.recommend(turns, semantic=False)
+    assert fields(result)[0] == "scene_safety"
+
+
+def test_traffic_collision_still_asks_safety(real_engine):
+    result = real_engine.recommend([turn(0, "caller", "교통사고가 났어요.")], semantic=False)
+    assert "scene_safety" in fields(result)

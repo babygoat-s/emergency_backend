@@ -1,7 +1,7 @@
 import re
 
 from app.rag.extract import compact
-from app.rag.question_bank import local_question
+from app.rag.question_bank import QUESTION_FOCUS, local_question
 from app.rag.rules import PROTOCOL_ALIASES, field_for
 from app.rag.schemas import ConsultationState, ManualChunk, Observation, Turn
 
@@ -101,6 +101,18 @@ FACT_PATTERNS = {
         ("yes", r"(?:[2-9]|두|세|네|여러)\s*(?:번|차례).{0,12}(?:실신|의식을 잃)"),
     ],
 }
+# [실험] 네/아니요로 시작하는 답 ("네, 말은 하세요", "아뇨 안 토했어요")
+ANSWER_PREFIX = re.compile(
+    r"^(?:(?P<yes>네|예|응|어|맞아요|맞습니다|그래요)|(?P<no>아니요|아니오|아뇨|아니|아닙니다))"
+    r"(?=[\s.,!~]|$)"
+)
+# [실험] 현장 위험 단서. 이런 말이 있을 때만 현장 안전을 신고자에게 묻는다 (docs/RAG.md 106행).
+SCENE_HAZARD = re.compile(
+    r"가해자|범인|때린\s*사람|찌른\s*사람|(?:칼|흉기|무기).{0,6}(?:든|들고|휘두)"
+    r"|아직.{0,8}(?:근처|옆에|있어|있어요)|불이\s*(?:났|나|붙)|연기|가스|타는\s*냄새"
+    r"|도로|차(?:가|들이|도)\s*(?:다니|지나|많)|감전|전선|물에\s*(?:빠|잠)|무너|붕괴|폭발|위험해"
+)
+QUESTION_SHAPE = re.compile(r"[?？]|습니까|나요|세요|어요\?|인가요")
 UNCERTAINTY = re.compile(r"모르|불확실|같아|같습|아마|확인.*(?:안|못)|잘 안 보")
 ABSENCE_EXCEPTION = re.compile(
     r"없었(?:던|지만|는데|다가)|없(?:으면|을 때)|쉬(?:면|는다면|겠)|않(?:으면|을 때|다가)"
@@ -135,11 +147,17 @@ def update_state(
     pending_field = None
     pending_normal_breathing = False
     pending_text_answer = False
+    pending_negative = False
+    pending_turns_left = 0
     protocols = set()
     for turn in turns:
         text = turn.text.strip()
-        if turn.speaker == "operator":
+        # [실험] 화자 모델이 없으면 화자가 모두 unknown이라,
+        # 질문 모양의 unknown 발화도 질문으로 본다.
+        is_question = turn.speaker == "operator" or (turn.speaker == "unknown" and "?" in text)
+        if is_question:
             if "?" in text or re.search(r"습니까|나요|세요", text):
+                pending_negative = False
                 for question in questions:
                     phrase = compact(re.sub(r"^\([^)]*\)|^[a-d][.]", "", question.text))
                     phrased = compact(local_question(question))
@@ -154,6 +172,26 @@ def update_state(
                         pending_text_answer = bool(
                             re.search(r"언제|어디|얼마|무엇|몇 |어떻게", question.text)
                         )
+                # [실험] 매뉴얼 문장과 달라도 칸별 핵심어로 무엇을 물었는지 판단한다.
+                if pending_field is None:
+                    for field, pattern in QUESTION_FOCUS.items():
+                        if field in {"repeated_syncope", "symptom_onset"}:
+                            continue
+                        if re.search(pattern, text):
+                            pending_field = field
+                            pending_normal_breathing = field == "breathing" and bool(
+                                re.search(r"잘|정상|평소", text)
+                            )
+                            pending_text_answer = bool(
+                                re.search(r"언제|어디|얼마|무엇|몇 |어떻게", text)
+                            )
+                            state.asked_question_ids.extend(
+                                q.source.question_id for q in questions if field_for(q) == field
+                            )
+                            # "토하지는 않았어요?"에 "네"만 답하면 뜻이 애매하므로 확정하지 않는다.
+                            pending_negative = bool(re.search(r"않|안\s|없", text))
+                            break
+                pending_turns_left = 2
             continue
         # Questions and quoted instructions are never treated as patient answers.
         if "?" in text or re.search(r"습니까|인가요|나요$", text):
@@ -173,12 +211,10 @@ def update_state(
                 current=current or field == "chief_complaint",
             )
 
-        if (
-            pending_field
-            and not pending_text_answer
-            and re.fullmatch(r"(?:네|예|맞아요|아니요|아니오|아닙니다)[.!\s]*", text)
-        ):
-            value = "no" if text.startswith("아니") else "yes"
+        answer_field, answer_value = None, None
+        prefix = ANSWER_PREFIX.match(text)
+        if pending_field and not pending_text_answer and prefix and not pending_negative:
+            value = "no" if prefix.group("no") else "yes"
             if pending_field == "consciousness":
                 value = "absent" if value == "no" else "alert"
             if pending_field == "breathing":
@@ -186,10 +222,18 @@ def update_state(
                     value = "abnormal" if value == "no" else "normal"
                 else:
                     value = "absent" if value == "no" else "present"
-            record(pending_field, value)
+            # 답 안의 구체적인 내용(예: "숨은 잘 쉬어요")이 있으면 그쪽을 먼저 따르도록
+            # 뒤에서 기록한다.
+            answer_field, answer_value = pending_field, value
+            pending_field = None
         elif pending_field and pending_text_answer:
             record(pending_field, text[:500])
-        pending_field = None
+            pending_field = None
+        # [실험] 질문 직후 신고자 발화 2개까지 답으로 본다.
+        pending_turns_left -= 1
+        if pending_turns_left <= 0:
+            pending_field = None
+            pending_negative = False
         clauses = [
             part.strip()
             for part in re.split(r"[.!?,\n]|(?<=고)\s+|(?<=며)\s+|(?<=는데)\s+(?=지금|현재)", text)
@@ -198,6 +242,11 @@ def update_state(
         for clause in clauses:
             if re.search(r"예전에|작년에|과거에|다른 환자|가족력", clause):
                 continue
+            hazard = SCENE_HAZARD.search(clause)
+            if hazard and state.fields.get("scene_safety", Observation()).status == "unknown":
+                state.fields["scene_safety"] = Observation(
+                    status="uncertain", value="hazard_cue", evidence=clause[:1000], turn_id=turn.id
+                )
             for field, patterns in FACT_PATTERNS.items():
                 for value, pattern in patterns:
                     if value == "absent" and ABSENCE_EXCEPTION.search(clause):
@@ -220,6 +269,8 @@ def update_state(
             paralysis = state.fields.get("paralysis", Observation())
             if paralysis.value == "yes":
                 protocols.add("P02")
+        if answer_field and state.fields.get(answer_field, Observation()).turn_id != turn.id:
+            record(answer_field, answer_value)
         age = re.search(r"(?<!\d)(\d{1,3})\s*(?:살|세)(?!요)", text)
         if age and int(age[1]) <= 120:
             record("age", age[1], next(part for part in clauses if age[0] in part))

@@ -39,6 +39,7 @@ PHRASING = {
 }
 
 SCENE_RISK_PROTOCOLS = {"P19", "P20", "P24", "P25", "P26", "P30", "P33"}
+VIOLENCE_PROTOCOLS = {"P26", "P30"}  # [실험] 위험 단서가 있을 때만 현장 안전 질문
 QUESTION_FOCUS = {
     "consciousness": r"의식|반응|깨어|정신|대답|또렷",
     "breathing": r"숨|호흡",
@@ -97,9 +98,14 @@ def relevant_question(chunk, binding, state):
             exposure = state.fields.get(exposure_field, Observation())
             return exposure.value == "yes"
     if field == "scene_safety":
+        # [실험] 현장 안전은 상담원 확인 항목이다. 감전·교통사고·익수·가스·대량재해처럼
+        # 현장 자체가 위험한 범주이거나, 신고에 위험 단서(가해자 근처 등)가 있어 안전 여부가
+        # 불확실할 때만 신고자 질문 후보로 쓴다. 자상(P26)·폭행(P30)은 범주만으로는 묻지 않는다.
+        # 주의: 매뉴얼 P26(38쪽)·P30(42쪽)은 1번 질문이 "당신은 안전합니까?"라서 원문 순서와 다르다.
         safety = state.fields.get(field, Observation())
         return safety.status == "uncertain" or any(
-            reported_protocol(state, protocol) for protocol in SCENE_RISK_PROTOCOLS
+            reported_protocol(state, protocol)
+            for protocol in SCENE_RISK_PROTOCOLS - VIOLENCE_PROTOCOLS
         )
     if chunk.source.protocol_id == "P03" and "두통이 이렇게 심한" in chunk.text:
         headache = state.fields.get("protocol:P03", Observation())

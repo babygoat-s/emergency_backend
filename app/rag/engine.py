@@ -122,6 +122,7 @@ class RagEngine:
         protocols = set(state.protocol_ids)
         confirmed_codes = {symptom.code for symptom in symptoms}
         duplicates = confirmed_codes.intersection(symptom.code for symptom in estimates)
+        reported_symptoms = list(symptoms)
         symptoms = [symptom for symptom in symptoms if symptom.code not in duplicates]
         for symptom in symptoms:
             protocol = SYMPTOM_PROTOCOLS.get(symptom.code)
@@ -133,6 +134,22 @@ class RagEngine:
                         status="uncertain", value="yes", origin="symptom_model"
                     )
                 protocols.add(protocol)
+        # [실험] 증상 분류 결과를 상태표의 빈 칸에 채운다. 대화에서 이미 정해진 값은 덮지 않는다.
+        model_fields = {"nausea_vomiting": ("vomiting", "yes"), "laceration": ("trauma", "yes")}
+        for symptom in reported_symptoms:
+            target = model_fields.get(symptom.code)
+            if target and state.fields.get(target[0], Observation()).status == "unknown":
+                state.fields[target[0]] = Observation(
+                    status="confirmed", value=target[1], origin="symptom_model"
+                )
+        if reported_symptoms and (
+            state.fields.get("chief_complaint", Observation()).status == "unknown"
+        ):
+            state.fields["chief_complaint"] = Observation(
+                status="confirmed",
+                value=", ".join(symptom.label for symptom in reported_symptoms),
+                origin="symptom_model",
+            )
         current = rule_state or state
         urgent = any(
             current.fields.get(field, Observation()).status == "uncertain"

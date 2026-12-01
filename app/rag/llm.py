@@ -138,11 +138,27 @@ def compact_candidates(payload):
     return {f"question_{i}": candidate for i, candidate in enumerate(candidates, 1)}
 
 
+WIRE_ID_PREFIX = "u"
+
+
+def wire_id(turn_id):
+    """[실험] LLM에 보내는 발화 ID. 숫자만 있는 ID("3")는 작은 모델이 따옴표 없이 숫자로 쓰려다
+    문자열 스키마에 막혀 공백만 이어 쓰고 출력 한도에서 잘렸다(qwen3.5:4b, Dev 20건 중 4건).
+    앞에 글자를 붙이면 0건이 됐다. 응답을 받을 때 from_wire_id로 되돌린다."""
+    return WIRE_ID_PREFIX + str(turn_id)
+
+
+def from_wire_id(value):
+    return value.removeprefix(WIRE_ID_PREFIX)
+
+
 def compact_request(payload):
     turns = payload["conversation"]
     evidence_ids = [
-        turn["id"] for turn in turns if report_statements(turn["text"], turn["speaker"])
-    ] or [""]
+        wire_id(turn["id"])
+        for turn in turns
+        if report_statements(turn["text"], turn["speaker"])
+    ] or [wire_id("")]
     candidates = compact_candidates(payload)
     if payload["task"] == "rewrite_questions_only":
         turns = turns[-6:]
@@ -165,7 +181,7 @@ def compact_request(payload):
     inputs = {
         "conversation": [
             [
-                turn["id"],
+                wire_id(turn["id"]),
                 turn["speaker"],
                 " ".join(report_statements(turn["text"], turn["speaker"])) or turn["text"],
             ]
@@ -426,7 +442,7 @@ class RagLLM:
         compact = json.loads(response)
         patch = {}
         if payload["task"] != "rewrite_questions_only":
-            summary_turn = compact["summary_turn"]
+            summary_turn = from_wire_id(compact["summary_turn"])
             turn = next(
                 (turn for turn in payload["conversation"] if turn["id"] == summary_turn), None
             )

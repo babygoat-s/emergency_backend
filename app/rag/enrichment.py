@@ -55,10 +55,13 @@ def numbers_supported(text: str, evidence: str) -> bool:
         # 119 in a service name is not a newly asserted patient measurement.
         value = re.sub(
             r"(?<!\d)119(?=\s*(?:신고|상담|구급|센터|상황|통화|"
-            r"에\s*(?:신고|연락|전화)|로\s*(?:신고|연락|전화)))",
+            r"에\s*(?:신고|연락|전화)|로\s*(?:신고|연락|전화)"
+            # [실험] 작은 모델이 "119를 신고함"처럼 써서 요약이 버려졌다(Dev 20건 중 1건).
+            r"|를\s*(?:신고|호출|부르|불러|불렀|요청)))",
             "",
             value,
         )
+        value = re.sub(r"코로나\s*-?\s*19", "코로나", value)  # [실험] 병명 속 숫자
         return set(re.findall(r"\d+(?:[.]\d+)?", value))
 
     return values(text) <= values(evidence)
@@ -95,15 +98,21 @@ def valid_quotes(quotes, turns) -> bool:
     return True
 
 
+# [실험] 작은 모델이 요약 끝에 "(근거: u1, u3)"처럼 발화 ID를 적어, 그 숫자 때문에
+# 요약이 버려졌다(Dev 20건 중 1건). 화면에도 필요 없는 부분이라 검사 전에 지운다.
+EVIDENCE_NOTE = re.compile(r"\s*[(\[]\s*(?:근거|출처|발화|참고)\s*[:：]?[^)\]]*[)\]]")
+
+
 def supported_summary(patch: Extraction, turns) -> str | None:
-    if not patch.summary.strip() or not valid_quotes(patch.summary_evidence, turns):
+    summary = EVIDENCE_NOTE.sub("", patch.summary).strip()
+    if not summary or not valid_quotes(patch.summary_evidence, turns):
         return None
     evidence = reported_text(turns)
     role_claim = re.search(
         r"(?:상담원|접수\s*담당자)(?:은|는|이|가)[^.!?]{0,60}"
         r"(?:현장에|환자와\s*함께|환자\s*옆|안전한\s*장소)",
-        patch.summary,
+        summary,
     )
     if role_claim and not re.search(r"상담원|접수\s*담당자", evidence):
         return None
-    return patch.summary.strip() if numbers_supported(patch.summary, evidence) else None
+    return summary if numbers_supported(summary, evidence) else None

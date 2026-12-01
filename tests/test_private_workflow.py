@@ -12,7 +12,7 @@ from app.errors import ServiceError
 from app.privacy import is_loopback_endpoint, prepare_llm_payload, require_llm_destination
 from app.providers.whisper import WhisperTranscriber
 from app.rag.engine import RagEngine, conditions_met
-from app.rag.llm import RagLLM
+from app.rag.llm import wire_id, RagLLM
 from app.rag.schemas import ConsultationState, Observation, RagResult, Turn
 from app.realtime import RealtimeSession
 from app.recognition_quality import REVIEW_FAILED, suspicious_reply_runs, trusted_text
@@ -117,13 +117,13 @@ def test_local_llm_receives_original_turn_and_returns_grounded_analysis(monkeypa
         schema = request_body["response_format"]["json_schema"]["schema"]["properties"]
         assert set(schema) == {"summary", "summary_turn"}
         assert "urgency" not in request_body["messages"][0]["content"]
-        assert schema["summary_turn"]["enum"] == [turn.id]
+        assert schema["summary_turn"]["enum"] == [wire_id(turn.id)]
         assert json.loads(request_body["messages"][1]["content"])["conversation"] == [
-            [turn.id, turn.speaker, turn.text]
+            [wire_id(turn.id), turn.speaker, turn.text]
         ]
         content = {
             "summary": summary,
-            "summary_turn": turn.id,
+            "summary_turn": wire_id(turn.id),
             "urgency": "high",
         }
         return httpx.Response(

@@ -12,7 +12,7 @@ from app.rag.enrichment import Enrichment, QuestionDraft
 from app.rag.extract import question_parts
 from app.rag.llm import RagLLM, compact_request
 from app.rag.question_bank import matches_question_focus
-from app.rag.rules import binding_for
+from app.rag.rules import binding_for, field_for
 from app.rag.schemas import (
     ConsultationState,
     ManualChunk,
@@ -81,52 +81,53 @@ def caller(text, id="0"):
     return Turn(id=id, speaker="caller", text=text)
 
 
-def add_headache_protocol(engine):
+def add_fever_protocol(engine):
+    # [실험] B 추정 질문은 열상·복통·고열만 내므로 고열(P04)로 시험한다.
     source = engine._store.questions[0].source.model_copy(
-        update={"protocol_id": "P03", "pdf_page": 13, "question_id": None}
+        update={"protocol_id": "P04", "pdf_page": 14, "question_id": None}
     )
     engine._store.chunks.append(
         ManualChunk(
-            id="headache-protocol",
+            id="fever-protocol",
             source=source,
-            protocol_name="두통",
+            protocol_name="발열",
             kind="protocol",
-            text="3. 두통\n의식이 또렷합니까?",
+            text="4. 발열\n의식이 또렷합니까?",
             order=0,
         )
     )
 
 
 def test_estimates_are_grounded_questions_without_creating_new_facts(engine):
-    add_headache_protocol(engine)
-    estimate = Symptom(code="headache", label="두통", score=0.98)
+    add_fever_protocol(engine)
+    estimate = Symptom(code="fever", label="고열", score=0.98)
     clear = [caller("아버지가 주저앉았어요.")]
     result = engine.recommend(clear, semantic=False, estimates=[estimate])
-    assert "protocol:P03" not in result.state.fields
+    assert "protocol:P04" not in result.state.fields
     question = result.questions[-1]
-    assert question.field == "symptom_presence:headache"
-    assert question.source.pdf_page == 13 and question.source_excerpt == "3. 두통"
+    assert question.field == "symptom_presence:fever"
+    assert question.source.pdf_page == 14 and question.source_excerpt == "4. 발열"
     context, _ = engine.question_context(result)
     assert context[question.source.question_id]["field"] == question.field
-    assert matches_question_focus(question.field, "환자분은 머리도 아프신가요?")
-    assert not matches_question_focus(question.field, "두통이 언제부터 있으셨나요?")
+    assert matches_question_focus(question.field, "환자분은 열이 나시나요?")
+    assert not matches_question_focus(question.field, "열이 언제부터 있으셨나요?")
     duplicates = engine.recommend(clear, [estimate], semantic=False, estimates=[estimate])
     assert question.field not in {q.field for q in duplicates.questions}
-    assert "P03" not in duplicates.state.protocol_ids
-    denied = engine.recommend([caller("두통은 없어요.")], semantic=False, estimates=[estimate])
+    assert "P04" not in duplicates.state.protocol_ids
+    denied = engine.recommend([caller("열은 없어요.")], semantic=False, estimates=[estimate])
     assert question.field not in {q.field for q in denied.questions}
 
 
 @pytest.mark.parametrize("confirmed_after_stop", [False, True])
 def test_realtime_estimates_only_feed_grounded_questions(backend, engine, confirmed_after_stop):
-    add_headache_protocol(engine)
+    add_fever_protocol(engine)
     for settings in (backend.service.settings, engine.settings):
         settings.rag_enabled = True
         settings.rag_llm_provider = "openai_compatible"
         settings.rag_llm_compact_request = True
     backend.service.rag = engine
     primary = Symptom(code="nausea_vomiting", label="구토·오심", score=0.9)
-    estimate = Symptom(code="headache", label="두통", score=0.8)
+    estimate = Symptom(code="fever", label="고열", score=0.8)
     seen = []
 
     def classify(text):
@@ -148,18 +149,18 @@ def test_realtime_estimates_only_feed_grounded_questions(backend, engine, confir
                 state=result.state, status="completed", summary="쓰러짐을 보고했습니다."
             )
         assert questions_only
-        question = next(q for q in result.questions if q.field == "symptom_presence:headache")
+        question = next(q for q in result.questions if q.field == "symptom_presence:fever")
         assert {q.field for q in result.questions if q.field.startswith("symptom_presence:")} == {
             question.field
         }
-        assert context[question.source.question_id]["text"] == "3. 두통"
+        assert context[question.source.question_id]["text"] == "4. 발열"
         return Enrichment(
             state=result.state,
             status="completed",
             questions=[
                 QuestionDraft(
                     candidate_id=question.source.question_id,
-                    question="쓰러지신 환자분에게 두통도 있나요?",
+                    question="쓰러지신 환자분에게 열이 있나요?",
                     reason="동반 증상 확인",
                     source_ids=[question.source.question_id],
                 )
@@ -184,7 +185,7 @@ def test_realtime_estimates_only_feed_grounded_questions(backend, engine, confir
                 break
         assert saw_symptoms
         assert [s["code"] for s in live["symptoms"]] == [primary.code]
-        assert live["rag"]["questions"][0]["field"] == "symptom_presence:headache"
+        assert live["rag"]["questions"][0]["field"] == "symptom_presence:fever"
         socket.send_bytes(frame[: len(frame) // 2])
         socket.send_json({"type": "finish"})
         final = None
@@ -195,6 +196,22 @@ def test_realtime_estimates_only_feed_grounded_questions(backend, engine, confir
     assert final["rag"]["summary"]
     assert final["rag"]["questions"] == ([] if confirmed_after_stop else live["rag"]["questions"])
     assert len(seen) == 1
+
+
+def test_estimate_questions_limited_to_three_codes_with_evidence(engine):
+    # [실험] 두통 추정은 질문을 내지 않고, 고열 추정은 단서 문장 또는 "근거 문장 없음"을 붙인다.
+    add_fever_protocol(engine)
+    headache = Symptom(code="headache", label="두통", score=0.98)
+    fever = Symptom(code="fever", label="고열", score=0.9)
+    turns = [caller("아버지가 몸살 기운이 있어요.")]
+    result = engine.recommend(turns, semantic=False, estimates=[headache, fever])
+    fields = [q.field for q in result.questions]
+    assert "symptom_presence:headache" not in fields
+    question = next(q for q in result.questions if q.field == "symptom_presence:fever")
+    assert "몸살" in question.reason
+    bare = engine.recommend([caller("아버지가 주저앉았어요.")], semantic=False, estimates=[fever])
+    question = next(q for q in bare.questions if q.field == "symptom_presence:fever")
+    assert question.reason.endswith("근거 문장 없음")
 
 
 def test_confirmed_fields_are_not_repeated_and_negation_is_clause_scoped(engine):
@@ -242,7 +259,8 @@ def test_source_question_answer_updates_dynamic_field_and_enables_branch(engine)
     child = parent.model_copy(update={"text": "(예) 언제 시작했습니까?", "condition_text": "(예)"})
     turns = [Turn(id="0", speaker="operator", text=parent.text), caller("네", "1")]
     state = update_state(turns, [parent])
-    assert state.fields[source.question_id].value == "yes"
+    # [실험] 이 질문은 질문지의 공통 칸(onset)으로 묶였다.
+    assert state.fields[field_for(parent)].value == "yes"
     assert conditions_met(binding_for(child, parent), state)
 
 
@@ -399,7 +417,7 @@ def test_syncope_rewrite_must_ask_about_patient_state(engine):
     result = asyncio.run(engine.refine(turns, original))
     question = next(q for q in result.questions if q.field == "syncope")
     assert question.selection_origin == "developer_rule"
-    assert "의식을 잃었거나" in question.question
+    assert "정신을 잃은" in question.question  # [실험] 질문지 문장 틀
     assert question.source_excerpt == chunk.text
 
 

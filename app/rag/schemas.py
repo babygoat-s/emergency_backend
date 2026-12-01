@@ -77,6 +77,8 @@ class Recommendation(RagModel):
     condition_text: str | None = None
     supporting_sources: list[Source] = Field(default_factory=list)
     selection_origin: Literal["developer_rule", "llm_ranking", "llm_rewrite"] = "developer_rule"
+    # [실험] 이 질문으로 확인하는 매뉴얼 분류 기준(원문 문구와 쪽수). 판정이 아니다.
+    criteria: list[str] = Field(default_factory=list)
 
 
 class Reference(RagModel):

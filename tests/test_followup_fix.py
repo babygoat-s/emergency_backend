@@ -98,7 +98,7 @@ def test_paraphrased_vomiting_question_is_not_recommended_again(real_engine):
 
 
 def test_symptom_model_vomiting_fills_state(real_engine):
-    turns = [turn(0, "caller", "엄마가 아까부터 계속 올렸어요")]
+    turns = [turn(0, "caller", "엄마가 아까부터 속이 계속 안 좋대요")]
     symptoms = [Symptom(code="nausea_vomiting", label="구토·오심", score=0.99)]
     result = real_engine.recommend(turns, symptoms, semantic=False)
     fact = result.state.fields["vomiting"]
@@ -172,10 +172,10 @@ def fill_with(monkeypatch, answer, turns, fields, state=None, base_url="http://1
 def test_llm_fill_confirms_field_with_caller_evidence(monkeypatch):
     turns = [
         turn(0, "operator", "환자분 상태는 어떠세요?"),
-        turn(1, "caller", "아까 두 번 올렸어요"),
+        turn(1, "caller", "지금 임신 8개월이에요"),
     ]
-    filled, sent = fill_with(monkeypatch, {"f_1": "yes", "t_1": "1"}, turns, ["vomiting"])
-    fact = filled.fields["vomiting"]
+    filled, sent = fill_with(monkeypatch, {"f_1": "yes", "t_1": "1"}, turns, ["pregnancy"])
+    fact = filled.fields["pregnancy"]
     assert (fact.status, fact.value, fact.origin, fact.turn_id) == (
         "confirmed",
         "yes",

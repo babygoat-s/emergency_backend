@@ -5,6 +5,7 @@ These are developer scheduling/phrasing rules, never new clinical criteria.
 
 import re
 
+from app.rag.question_sheet import QUESTION_SLOT, slot_field
 from app.rag.rules import binding_for, field_for
 from app.rag.schemas import Observation
 
@@ -149,6 +150,15 @@ def active_binding(chunk, questions, stored, state):
     binding["review_reasons"] = list(binding.get("review_reasons", []))
     if chunk.source.protocol_id == "P12" and "두 번 이상 실신" in chunk.text:
         binding["field"] = "repeated_syncope"
+    if chunk.source.question_id in QUESTION_SLOT:
+        # [실험] 공통 칸으로 묶은 질문: 칸 이름과 조건의 칸 이름을 질문지 기준으로 바꾼다.
+        binding["field"] = field_for(chunk)
+        binding["conditions"] = [
+            {**c, "field": slot_field(QUESTION_SLOT[c["field"]])}
+            if c.get("field") in QUESTION_SLOT
+            else c
+            for c in binding["conditions"]
+        ]
     if chunk.source.protocol_id == "P02" and binding.get("origin") == "developer_rule":
         binding["field"] = field_for(chunk)
         if binding["field"] in {"speech_difficulty", "paralysis", "sensory_change"}:

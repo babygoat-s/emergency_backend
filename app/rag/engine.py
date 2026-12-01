@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from threading import Lock
 from time import monotonic
 
@@ -14,6 +15,7 @@ from app.rag.question_bank import (
     relevant_question,
     reported_protocol,
 )
+from app.rag.question_sheet import SLOTS, criteria_text, fill, patient_word
 from app.rag.rules import SYMPTOM_PROTOCOLS, field_for
 from app.rag.schemas import (
     Observation,
@@ -61,6 +63,35 @@ def field_answered(field, source_text, state):
     return not (field == "breathing" and "정상" in source_text and fact.value == "present")
 
 
+# [실험] B(추정 모델) 질문은 열상·복통·고열만 낸다. 근거는 신고자 발화의 단서표로 찾고,
+# 없으면 "근거 문장 없음"으로 표시한다. 진단이 아니라 동반 여부를 묻는 질문이다.
+ESTIMATE_CUES = {
+    "laceration": (
+        r"교통사고|사고|다쳤|다치|칼|찔|베였|베어|추락|떨어졌|떨어져|넘어|부딪|찢어|맞았|유리|피가|피를",
+        "{who} 다치거나 찢어진 곳이 있어요?",
+    ),
+    "abdominal_pain": (
+        r"배(?:가|를|도)?\s*(?:아|쥐|뒤틀)|복통|명치|속이\s*(?:안\s*좋|아프|쓰리)|체했|소화|윗배|아랫배",
+        "{who} 배가 아프다고 하세요?",
+    ),
+    "fever": (
+        r"열(?:이|도|나)|뜨거|체온|오한|몸살|감기|\d+(?:\.\d)?\s*도",
+        "{who} 열이 나세요?",
+    ),
+}
+
+
+def estimate_evidence(code, turns):
+    pattern = re.compile(ESTIMATE_CUES[code][0])
+    for turn in turns:
+        if turn.speaker == "operator":
+            continue
+        for clause in re.split(r"[.!?,\n]", turn.text):
+            if pattern.search(clause):
+                return clause.strip()[:80]
+    return None
+
+
 def estimated_questions(store, turns, symptoms, confirmed_codes):
     protocols = {c.source.protocol_id: c for c in store.chunks if c.kind == "protocol"}
     questions = []
@@ -68,16 +99,21 @@ def estimated_questions(store, turns, symptoms, confirmed_codes):
         code = symptom.code
         anchor = protocols.get(SYMPTOM_PROTOCOLS.get(code))
         field = f"{SYMPTOM_PRESENCE}{code}"
+        if code not in ESTIMATE_CUES:
+            continue
         if not anchor or not estimate_question_is_open(field, turns, confirmed_codes):
             continue
         excerpt = next(
             (line.strip() for line in anchor.text.splitlines() if anchor.protocol_name in line),
             anchor.protocol_name,
         )[:220]
+        evidence = estimate_evidence(code, turns)
         questions.append(
             Recommendation(
-                question=f"환자분에게 {symptom.label} 증상이 있나요?",
-                reason="추정 모델이 감지한 미확인 증상의 동반 여부를 확인합니다.",
+                question=ESTIMATE_CUES[code][1]
+                .format(who=patient_word(turns))
+                .replace("환자분 ", "환자분, ", 1),
+                reason=(f'추정 근거: "{evidence}"' if evidence else "추정 근거: 근거 문장 없음"),
                 related_symptom=symptom.label,
                 priority=3,
                 source=anchor.source.model_copy(update={"question_id": f"{anchor.id}:{code}"}),
@@ -265,9 +301,12 @@ class RagEngine:
                 if binding["priority"] <= 2
                 else f"{chunk.protocol_name} 프로토콜에서 아직 확인되지 않은 원문 질문입니다."
             )
+            slot = binding["field"] if binding["field"] in SLOTS else None
+            text = fill(slot, turns, reported_symptoms) if slot else local_question(chunk)
             selected.append(
                 Recommendation(
-                    question=contextual_question(local_question(chunk), binding["field"], state),
+                    question=contextual_question(text, binding["field"], state),
+                    criteria=criteria_text(slot, protocols) if slot else [],
                     reason=reason,
                     related_symptom=chunk.protocol_name,
                     priority=binding["priority"],

@@ -2,6 +2,7 @@
 
 import re
 
+from app.rag.question_sheet import QUESTION_SLOT, slot_field
 from app.rag.schemas import ManualChunk
 
 FIELD_PATTERNS = [
@@ -94,6 +95,10 @@ PROTOCOL_ALIASES = {
 
 
 def field_for(chunk: ManualChunk) -> str:
+    # [실험] 질문지(question_sheet)의 공통 칸으로 묶인 질문은 그 칸을 쓴다.
+    slot = QUESTION_SLOT.get(chunk.source.question_id or "")
+    if slot:
+        return slot_field(slot)
     for field, pattern in FIELD_PATTERNS:
         if re.search(pattern, chunk.text):
             return field

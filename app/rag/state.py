@@ -1,7 +1,8 @@
 import re
 
 from app.rag.extract import compact
-from app.rag.question_bank import QUESTION_FOCUS, local_question
+from app.rag.question_bank import local_question
+from app.rag.question_sheet import SLOT_RE, SLOTS, slot_field
 from app.rag.rules import PROTOCOL_ALIASES, field_for
 from app.rag.schemas import ConsultationState, ManualChunk, Observation, Turn
 
@@ -120,11 +121,142 @@ ABSENCE_EXCEPTION = re.compile(
 )
 
 
+# [실험] 질문지 외 도입 칸의 물음 단서(신고 대화의 대원 질문에서 자주 쓰는 표현을 일반화).
+INTRO_ASK = {
+    "location": r"주소|위치|몇\s*(?:층|호|동|번지|단지)|어디\s*(?:쯤|계세요|계신|있어요|예요"
+    r"|에요|세요|로\s*가면|십니까)"
+    r"|무슨\s*아파트",
+    "chief_complaint": r"무슨\s*일|어떤\s*일|무엇을\s*도와|뭘\s*도와|어떻게\s*도와"
+    r"|어디(?:가)?\s*(?:제일\s*|많이\s*|좀\s*|어떻게\s*)?(?:아프|아파|편찮|안\s*좋|불편|힘드)"
+    r"|어떻게\s*(?:아프|아파|편찮)|어떤\s*(?:상태|상황|증상)|무슨\s*증상|증상(?:이|은)?\s*(?:어"
+    r"|뭐)",
+    "age": r"몇\s*살|나이|연세|몇\s*세|생년월일|몇\s*년생",
+    "with_patient": r"같이\s*(?:계|있)|옆에\s*(?:계|있)|혼자\s*(?:계|있)|함께\s*있",
+    "callback": r"전화번호|연락처|연락\s*받",
+}
+INTRO_RE = {field: re.compile(pattern) for field, pattern in INTRO_ASK.items()}
+TEXT_FIELDS = {"location", "chief_complaint", "age", "callback"}
+FREE_TEXT_FIELDS = TEXT_FIELDS | {
+    slot_field(slot) for slot, spec in SLOTS.items() if spec["answer"][0][0] == "text"
+}
+NON_ANSWER = re.compile(
+    r"^(?:네|예|응|어|아|에|음)?[\s?？.,!~]*$|^(?:여보세요|잠시만|잠깐만|뭐라고)"
+)
+# 신고자가 스스로 말한 주호소·위치 (대화 데이터의 신고자 첫 발화 표현을 일반화)
+CHIEF_WORDS = re.compile(
+    r"아프|아파(?!트)|아퍼|통증|다쳤|다치|쓰러|토하|토했|토해|열이|피가|피를|숨이|숨을|어지러"
+    r"|어지럽"
+    r"|넘어|경련|발작|기운이|힘이\s*없|못\s*일어|못\s*움직|의식|화상|찢어|부었|설사|기침|가슴이"
+    r"|배가"
+    r"|머리가|호흡|마비|저려|떨어졌|사고|베였|찔렸|물렸|발진|두드러기|출혈|체했|구토|이상해|안\s*좋"
+)
+CHIEF_NEGATION = re.compile(r"(?:안|않|없)(?:아요|어요|고|는데|습니다)?\s*$|아프지\s*않|안\s*아")
+ADDRESS = re.compile(
+    r"[가-힣]+(?:동|구|로|길)\s*\d|\d+\s*(?:층|호|번지|단지)|아파트|빌라|오피스텔"
+    r"|[가-힣]{2,}(?:동|역|로|길)(?:인데|이에요|예요|입니다|이요|이거든요|[.,]|$|\s*앞)"
+)
+# 스스로 말한 내용으로 채워도 되는 칸: (허용 값, 같은 구절에 함께 있어야 하는 단서)
+SPONTANEOUS = {
+    "consciousness": (None, None),
+    "breathing": (None, None),
+    "vomiting": (None, None),
+    "syncope": (None, None),
+    "seizure": (None, None),
+    "gi_bleeding": ({"yes"}, None),
+    "vaginal_bleeding": ({"yes"}, None),
+    "chest_pain": (None, None),
+    "severe_bleeding": (None, None),
+    "asthma": ({"yes"}, None),
+    "bleeding_tendency": ({"yes"}, None),
+    "drooling": ({"yes"}, None),
+    "severe_headache": ({"yes"}, None),
+    "loc_history": ({"yes"}, None),
+    "mechanism": (None, r"다쳤|다치|사고|넘어|떨어|부딪|찔|베"),
+    "bleed_site": (None, r"피|다쳤|다치|찢어|베|부었|출혈|상처"),
+    "onset": (None, r"아프|아파(?!트)|토|열|쓰러|다쳤|다치|넘어|어지러|숨|경련|시작|생겼"),
+    "fall_height": (None, r"떨어|추락"),
+}
+
+
+def asked_slots(text):
+    """대원 발화가 물은 칸들과 그 칸을 물은 구절."""
+    found = []
+    for clause in re.split(r"(?<=[?？.])\s+", text):
+        for slot, (ask, _) in SLOT_RE.items():
+            if ask.search(clause):
+                found.append((slot_field(slot), clause))
+        for field, ask in INTRO_RE.items():
+            if ask.search(clause):
+                found.append((field, clause))
+    return list(dict(found).items())
+
+
+def prefix_value(field, question, yes):
+    """네/아니요만 한 답을 값으로 바꾼다.
+
+    부정형 질문("~없죠?", "~않았어요?")은 뜻이 애매해 정하지 않는다.
+    """
+    if re.search(r"없|않|안\s|못", question):
+        return None
+    if field == "consciousness":
+        if re.search(r"처지|저하|흐리|멍|이상", question):
+            return "altered" if yes else "alert"
+        return "alert" if yes else "absent"
+    if field == "breathing":
+        if re.search(r"곤란|힘들|힘드|차(?:요|세요|시|신|다)|가빠|가쁘|이상|헐떡|불편", question):
+            return "abnormal" if yes else "normal"
+        if re.search(r"잘|정상|괜찮|평소|편하", question):
+            return "normal" if yes else "abnormal"
+        return "present" if yes else "absent"
+    return "yes" if yes else "no"
+
+
+def slot_replies(pending, text):
+    """대원이 물은 칸들에 대한 신고자 답."""
+    if "?" in text or NON_ANSWER.match(text):
+        return {}
+    answers = {}
+    prefix = ANSWER_PREFIX.match(text)
+    for field, question in pending.items():
+        slot = next((s for s in SLOTS if slot_field(s) == field), None)
+        rules = SLOT_RE[slot][1] if slot else []
+        value = next((v for v, pattern in rules if v != "text" and pattern.search(text)), None)
+        if value is None and (field in TEXT_FIELDS or (rules and rules[0][0] == "text")):
+            value = text[:500]
+        if value is None and prefix and field not in TEXT_FIELDS:
+            value = prefix_value(field, question, not prefix.group("no"))
+        if value is not None:
+            answers[field] = value
+    return answers
+
+
+def spontaneous_slots(clause):
+    for slot, (values, cue) in SPONTANEOUS.items():
+        if cue and not re.search(cue, clause):
+            continue
+        for value, pattern in SLOT_RE[slot][1]:
+            match = pattern.search(clause)
+            if not match:
+                continue
+            if value == "text":
+                value = match[0]
+            if values is None or value in values:
+                yield slot_field(slot), value
+            break
+
+
 def apply_observation(
     state: ConsultationState, field: str, observation: Observation, *, current=False
 ):
     previous = state.fields.get(field, Observation())
-    if previous.status == "confirmed" and previous.value != observation.value and not current:
+    # [실험] 글로 된 답(주소, 경위 등)은 표현이 달라도 모순으로 보지 않는다.
+    free_text = field in FREE_TEXT_FIELDS
+    if (
+        previous.status == "confirmed"
+        and previous.value != observation.value
+        and not current
+        and not free_text
+    ):
         observation.status = "uncertain"
     state.fields[field] = observation
 
@@ -149,6 +281,7 @@ def update_state(
     pending_text_answer = False
     pending_negative = False
     pending_turns_left = 0
+    pending_slots = {}
     protocols = set()
     for turn in turns:
         text = turn.text.strip()
@@ -158,6 +291,7 @@ def update_state(
         if is_question:
             if "?" in text or re.search(r"습니까|나요|세요", text):
                 pending_negative = False
+                pending_slots = {}
                 for question in questions:
                     phrase = compact(re.sub(r"^\([^)]*\)|^[a-d][.]", "", question.text))
                     phrased = compact(local_question(question))
@@ -172,25 +306,16 @@ def update_state(
                         pending_text_answer = bool(
                             re.search(r"언제|어디|얼마|무엇|몇 |어떻게", question.text)
                         )
-                # [실험] 매뉴얼 문장과 달라도 칸별 핵심어로 무엇을 물었는지 판단한다.
-                if pending_field is None:
-                    for field, pattern in QUESTION_FOCUS.items():
-                        if field in {"repeated_syncope", "symptom_onset"}:
-                            continue
-                        if re.search(pattern, text):
-                            pending_field = field
-                            pending_normal_breathing = field == "breathing" and bool(
-                                re.search(r"잘|정상|평소", text)
-                            )
-                            pending_text_answer = bool(
-                                re.search(r"언제|어디|얼마|무엇|몇 |어떻게", text)
-                            )
-                            state.asked_question_ids.extend(
-                                q.source.question_id for q in questions if field_for(q) == field
-                            )
-                            # "토하지는 않았어요?"에 "네"만 답하면 뜻이 애매하므로 확정하지 않는다.
-                            pending_negative = bool(re.search(r"않|안\s|없", text))
-                            break
+                # [실험] 질문지 칸별 '물음 단서'로 무엇을 물었는지 판단한다(한 발화에 여러 칸 가능).
+                for field, clause in asked_slots(text):
+                    if field == pending_field:
+                        continue
+                    pending_slots[field] = clause
+                    state.asked_question_ids.extend(
+                        q.source.question_id for q in questions if field_for(q) == field
+                    )
+                if pending_field in pending_slots:
+                    pending_field = None
                 pending_turns_left = 2
             continue
         # Questions and quoted instructions are never treated as patient answers.
@@ -230,10 +355,14 @@ def update_state(
             record(pending_field, text[:500])
             pending_field = None
         # [실험] 질문 직후 신고자 발화 2개까지 답으로 본다.
+        slot_answers = slot_replies(pending_slots, text) if pending_slots else {}
+        if slot_answers or not NON_ANSWER.match(text):
+            pending_slots = {}
         pending_turns_left -= 1
         if pending_turns_left <= 0:
             pending_field = None
             pending_negative = False
+            pending_slots = {}
         clauses = [
             part.strip()
             for part in re.split(r"[.!?,\n]|(?<=고)\s+|(?<=며)\s+|(?<=는데)\s+(?=지금|현재)", text)
@@ -254,6 +383,12 @@ def update_state(
                     if re.search(pattern, clause):
                         record(field, value, clause)
                         break
+            for field, value in spontaneous_slots(clause):
+                if state.fields.get(field, Observation()).status == "unknown":
+                    record(field, value, clause)
+            if CHIEF_WORDS.search(clause) and not CHIEF_NEGATION.search(clause):
+                if state.fields.get("chief_complaint", Observation()).status == "unknown":
+                    record("chief_complaint", text[:500], clause)
             for protocol, aliases in PROTOCOL_ALIASES.items():
                 if any(alias in clause for alias in aliases):
                     if protocol == "P12" and re.search(r"쓰러질|실신할|잃을\s*뻔|잃지", clause):
@@ -271,6 +406,9 @@ def update_state(
                 protocols.add("P02")
         if answer_field and state.fields.get(answer_field, Observation()).turn_id != turn.id:
             record(answer_field, answer_value)
+        for field, value in slot_answers.items():
+            if state.fields.get(field, Observation()).turn_id != turn.id:
+                record(field, value)
         age = re.search(r"(?<!\d)(\d{1,3})\s*(?:살|세)(?!요)", text)
         if age and int(age[1]) <= 120:
             record("age", age[1], next(part for part in clauses if age[0] in part))
@@ -282,6 +420,11 @@ def update_state(
         )
         if location:
             record("location", location[1].strip(), location[0])
+        elif state.fields.get("location", Observation()).status == "unknown":
+            # [실험] 주소처럼 보이는 말(동·로·길+번지, 층·호, 아파트 등)도 위치 답으로 본다.
+            place = next((part for part in clauses if ADDRESS.search(part)), None)
+            if place:
+                record("location", place[:500], place)
         if re.search(r"여자|여성", text):
             record("sex", "female")
         elif re.search(r"남자|남성", text):

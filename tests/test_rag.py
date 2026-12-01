@@ -596,7 +596,8 @@ def test_text_api_splits_mixed_transcript_and_only_publishes_questions_with_grou
         assert result["llm_status"] == "partial"
         assert result["llm_error_code"] == "SUMMARY_UNGROUNDED"
         assert result["summary"] is None
-        assert result["questions"] == []
+        # [실험] LLM 검증 실패에도 매뉴얼 기준 질문을 그대로 보여 준다.
+        assert result["questions"]
 
 
 def test_audio_pipeline_omits_questions_when_llm_is_disabled(backend, engine):
@@ -612,11 +613,13 @@ def test_audio_pipeline_omits_questions_when_llm_is_disabled(backend, engine):
     )
     completed = asyncio.run(backend.service.complete(result))
     assert backend.analyzer.calls == []
-    assert not completed.manual_grounded
     assert completed.analysis is None
     assert completed.rag.summary is None
     assert completed.rag.summary_provider == "disabled"
-    assert completed.local_questions == completed.rag.questions == []
+    # [실험] LLM이 꺼져 있어도 매뉴얼 기준 질문을 그대로 보여 준다.
+    assert completed.rag.questions
+    assert {q.selection_origin for q in completed.rag.questions} == {"developer_rule"}
+    assert len(completed.local_questions) == len(completed.rag.questions)
 
 
 def test_compact_rag_uses_structural_candidates_while_semantic_search_loads(engine):
@@ -957,7 +960,10 @@ def test_rag_503_recovers_after_finish_without_stopping_transcription(backend, e
         assert initial["stage"] == "analysis"
         assert initial["data"]["rag"]["llm_status"] == "unavailable"
         assert initial["data"]["rag"]["summary"] is None
-        assert initial["data"]["rag"]["questions"] == initial["data"]["local_questions"] == []
+        # [실험] LLM 503이어도 매뉴얼 기준 질문을 그대로 보여 준다.
+        questions = initial["data"]["rag"]["questions"]
+        assert questions and {q["selection_origin"] for q in questions} == {"developer_rule"}
+        assert len(initial["data"]["local_questions"]) == len(questions)
         assert initial["data"]["transcript"]["text"]
         socket.send_json({"type": "finish"})
         completed = socket.receive_json()

@@ -115,12 +115,24 @@ class RagResult(RagModel):
         questions = (
             [q for q in self.questions if q.selection_origin == "llm_rewrite"] if complete else []
         )
+        # [실험] LLM이 실패해도 질문이 0개가 되지 않게, 매뉴얼 기준 질문을 그대로 보여 준다.
+        fallback = (
+            not complete
+            and self.status == "ready"
+            and not self.requires_immediate_operator_review
+            and self.llm_status not in {"not_requested", "pending"}
+            and bool(self.questions)
+        )
+        if fallback:
+            questions = list(self.questions)
         message = self.message
         if not self.requires_immediate_operator_review and self.status != "index_unavailable":
             if self.questions_status == "not_needed":
                 message = "추가로 확인할 후속 질문이 없습니다."
             elif not complete and self.llm_status in {"not_requested", "pending"}:
                 message = "LLM 분석이 완료되면 후속 질문을 표시합니다."
+            elif fallback:
+                message = "LLM이 질문을 다듬지 못해 매뉴얼 기준 질문을 그대로 표시합니다."
             elif not complete:
                 message = "LLM 분석을 완료하지 못해 후속 질문을 표시하지 않습니다."
             elif not questions:

@@ -133,3 +133,83 @@ def test_stabbing_with_hazard_cue_asks_safety(real_engine):
 def test_traffic_collision_still_asks_safety(real_engine):
     result = real_engine.recommend([turn(0, "caller", "교통사고가 났어요.")], semantic=False)
     assert "scene_safety" in fields(result)
+
+
+# --- ③ LLM 상태표 채우기 (HTTP는 가짜 응답) ---
+
+
+def fill_with(monkeypatch, answer, turns, fields, state=None, base_url="http://127.0.0.1:11434/v1"):
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.rag.llm import RagLLM
+
+    settings = Settings(
+        _env_file=None,
+        rag_llm_provider="openai_compatible",
+        rag_llm_base_url=base_url,
+        rag_llm_compact_request=True,
+    )
+    sent = []
+
+    async def post(self, url, **kwargs):
+        sent.append(kwargs["json"])
+        content = answer if isinstance(answer, str) else json.dumps(answer)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": content}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    llm = RagLLM(settings)
+    state = state or update_state(turns, [])
+    return asyncio.run(llm.fill_state(turns, state, fields)), sent
+
+
+def test_llm_fill_confirms_field_with_caller_evidence(monkeypatch):
+    turns = [
+        turn(0, "operator", "환자분 상태는 어떠세요?"),
+        turn(1, "caller", "아까 두 번 올렸어요"),
+    ]
+    filled, sent = fill_with(monkeypatch, {"f_1": "yes", "t_1": "1"}, turns, ["vomiting"])
+    fact = filled.fields["vomiting"]
+    assert (fact.status, fact.value, fact.origin, fact.turn_id) == (
+        "confirmed",
+        "yes",
+        "llm_extraction",
+        "1",
+    )
+    assert sent[0]["max_tokens"] < 100
+
+
+def test_llm_fill_rejects_operator_evidence(monkeypatch):
+    turns = [turn(0, "operator", "토하셨어요?"), turn(1, "caller", "잘 모르겠어요")]
+    filled, _ = fill_with(monkeypatch, {"f_1": "yes", "t_1": "0"}, turns, ["vomiting"])
+    assert filled.fields["vomiting"].status == "unknown"
+
+
+def test_llm_fill_contradicting_rule_becomes_uncertain(monkeypatch):
+    turns = [turn(0, "caller", "숨은 잘 쉬어요"), turn(1, "caller", "조금 헐떡여요")]
+    filled, _ = fill_with(monkeypatch, {"f_1": "no", "t_1": "1"}, turns, ["breathing"])
+    assert filled.fields["breathing"].status == "uncertain"
+
+
+def test_llm_fill_failure_returns_none(monkeypatch):
+    turns = [turn(0, "caller", "엄마가 아파요")]
+    filled, _ = fill_with(monkeypatch, '{"f_1": "ye', turns, ["vomiting"])
+    assert filled is None
+
+
+def test_llm_fill_is_local_only(monkeypatch):
+    turns = [turn(0, "caller", "엄마가 토했어요")]
+    filled, sent = fill_with(
+        monkeypatch,
+        {"f_1": "yes", "t_1": "0"},
+        turns,
+        ["vomiting"],
+        base_url="https://x.example/v1",
+    )
+    assert filled is None and sent == []

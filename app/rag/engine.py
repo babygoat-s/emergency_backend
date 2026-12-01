@@ -395,9 +395,40 @@ class RagEngine:
             self._llm = RagLLM(self.settings)
 
         context, sources = {}, {}
+        filled = False
+        fill = getattr(self._llm, "fill_state", None)
+        if (
+            self.settings.rag_llm_state_fill
+            and fill
+            and result.status != "index_unavailable"
+            and mode != "summary"
+            and not result.requires_immediate_operator_review
+        ):
+            # [실험] 후보 질문의 칸 + 의식·호흡 중 미확인 칸만 LLM에 묻는다.
+            asked = ["consciousness", "breathing"] + [
+                q.field for q in (result._candidates or result.questions)
+            ]
+            unknown = [
+                f
+                for f in dict.fromkeys(asked)
+                if result.state.fields.get(f, Observation()).status != "confirmed"
+            ]
+            try:
+                state = await asyncio.wait_for(
+                    fill(turns, result.state, unknown),
+                    timeout=max(1, min(30, deadline - monotonic() - 5)),
+                )
+            except TimeoutError:
+                state = None
+            if state is not None:
+                result = await run_in_threadpool(
+                    self.recommend, turns, symptoms, state=state, estimates=estimates
+                )
+                filled = True
         if result.status != "index_unavailable" and mode != "summary":
             if (
-                mode == "combined"
+                not filled
+                and mode == "combined"
                 and not result.requires_immediate_operator_review
                 and result.retrieval.get("mode") != "chroma_semantic_and_metadata"
             ):

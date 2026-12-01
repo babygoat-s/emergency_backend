@@ -379,7 +379,8 @@ def test_realtime_llm_tasks_send_only_their_output_fields_and_needed_context():
     assert not inputs["known_state"]
     payload["task"] = "summarize_consultation"
     inputs, schema = compact_request(payload)
-    assert schema["required"] == ["summary", "summary_turn"]
+    # 근거 ID를 먼저 받아야 작은 모델이 공백 반복으로 잘리지 않는다.
+    assert schema["required"] == ["summary_turn", "summary"]
     assert set(inputs) == {"conversation"}
     assert len(inputs["conversation"]) == 8
 

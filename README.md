@@ -136,7 +136,7 @@ REST와 WebSocket의 서버 처리 오류 `message`는 일반 안내 문구로 �
 
 `app/models/koelectra.py`에서 체크포인트를 불러와 증상을 분류합니다. `Speaker Diarization.pth`를 `models`에 배치하고 `SPEAKER_MODEL_PATH="models/Speaker Diarization.pth"`와 `SPEAKER_CLASS_ROLES=["operator","caller"]`를 설정하면 Wav2Vec2로 화자를 분류합니다. 사용자 정의 화자 모델은 `DIARIZER_FACTORY`로 연결합니다. `TRANSCRIBER_FACTORY`로 별도 STT를 연결할 수 있습니다.
 
-[Mission 2 학습·검증 결과와 서비스 적용](docs/IMPLEMENTATION_PRESENTATION.md#mission-2--화자-역할-분류)을 참고하세요. 91.66%는 사전 분리 발화 검증 정확도이며 운영 통합 성능은 별도 평가가 필요합니다.
+[화자 역할 분류의 학습·검증 결과와 서비스 적용](docs/IMPLEMENTATION_PRESENTATION.md#화자-역할-분류)을 참고하세요. 91.66%는 사전 분리 발화 검증 정확도이며 운영 통합 성능은 별도 평가가 필요합니다.
 
 화자 구간이 여러 개 겹치면 전사와 겹친 시간이 가장 긴 화자를 사용합니다. 신뢰할 수 있는 구간이 없으면 `unknown`을 반환합니다. 상담원 샘플 등록은 요청한 WebSocket 세션의 화자 분류에만 사용합니다. [실시간 API 명세](docs/API.md#실시간-음성-분석--websocket-apiv1analysisrealtime)에 PCM 전송 순서가 있습니다.
 

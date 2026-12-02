@@ -31,7 +31,7 @@ Transcript(
 
 ## 2. 화자 역할 분류 — Wav2Vec2Diarizer.diarize(audio, state) -> list[SpeakerSpan] | None
 
-음성 활동 감지로 공통 `AudioInput`을 발화 구간으로 나누고, 최대 4초의 16 kHz 음성을 Wav2Vec2로 분류합니다. 긴 발화는 여러 구간으로 나눕니다. 서비스는 12층·768차원 Wav2Vec2 인코더, 마스크 평균 풀링, 768→256→2 분류 헤드를 사용합니다. [Mission 2의 학습 조건·검증 결과·서비스 비교](../docs/IMPLEMENTATION_PRESENTATION.md#mission-2--화자-역할-분류)를 참고하세요.
+음성 활동 감지로 공통 `AudioInput`을 발화 구간으로 나누고, 최대 4초의 16 kHz 음성을 Wav2Vec2로 분류합니다. 긴 발화는 여러 구간으로 나눕니다. 서비스는 12층·768차원 Wav2Vec2 인코더, 마스크 평균 풀링, 768→256→2 분류 헤드를 사용합니다. [학습 조건·검증 결과·서비스 비교](../docs/IMPLEMENTATION_PRESENTATION.md#화자-역할-분류)를 참고하세요.
 
 예시 출력
 

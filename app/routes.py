@@ -121,7 +121,7 @@ async def recommend_questions(payload: RecommendRequest, service: Service):
         result = await service.rag.refine(
             payload.conversation, result, symptoms, estimates=estimates
         )
-    return result.for_client()
+    return result
 
 
 @router.get("/rag/status", summary="원문 인덱스 및 검토 현황")

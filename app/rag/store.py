@@ -3,6 +3,8 @@ from pathlib import Path
 from threading import Lock
 
 from app.config import ROOT
+from app.rag.catalog import QuestionCatalog
+from app.rag.dialogue import QuestionMatcher
 from app.rag.schemas import ManualChunk
 
 
@@ -42,8 +44,6 @@ class ManualStore:
         if not self.path.is_relative_to((root / "releases").resolve()):
             raise ValueError("Invalid corpus release path")
         self.manifest = json.loads((self.path / "manifest.json").read_text(encoding="utf-8"))
-        if self.manifest["embedding_model"] != settings.rag_embedding_model:
-            raise ValueError("Embedding model differs from index. Re-index first.")
         self.chunks = [
             ManualChunk.model_validate(x)
             for x in json.loads((self.path / "chunks.json").read_text(encoding="utf-8"))
@@ -51,6 +51,8 @@ class ManualStore:
         self.by_id = {chunk.id: chunk for chunk in self.chunks}
         self.questions = [chunk for chunk in self.chunks if chunk.kind == "question"]
         self.bindings = json.loads((self.path / "bindings.json").read_text(encoding="utf-8"))
+        self.catalog = QuestionCatalog.load(self)
+        self.question_matcher = QuestionMatcher(self.questions)
         self._embedding = None
         self._collection = None
         self._lock = Lock()
@@ -62,6 +64,8 @@ class ManualStore:
     def _load(self):
         with self._lock:
             if self._collection is None:
+                if self.manifest["embedding_model"] != self.settings.rag_embedding_model:
+                    raise ValueError("Embedding model differs from index. Re-index first.")
                 import chromadb
                 from chromadb.config import Settings as ChromaSettings
 

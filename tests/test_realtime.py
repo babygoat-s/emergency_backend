@@ -126,7 +126,7 @@ def test_whisper_transcript_is_sent_before_slow_speaker_and_keeps_same_sequence(
         assert ws.receive_json()["type"] == "finished"
 
 
-def test_local_search_defers_embeddings_during_backlog_and_finishes_after_silent_tail(backend):
+def test_rules_only_realtime_finishes_after_silent_tail(backend):
     service = backend.service
     service.settings.rag_enabled = True
     service.settings.rag_llm_provider = "disabled"
@@ -134,8 +134,8 @@ def test_local_search_defers_embeddings_during_backlog_and_finishes_after_silent
     calls = []
     sent = []
 
-    async def complete(result, *, semantic=True):
-        calls.append(semantic)
+    async def complete(result, *, semantic=True, mode="combined"):
+        calls.append((semantic, mode))
         return result
 
     async def send(event):
@@ -151,8 +151,8 @@ def test_local_search_defers_embeddings_during_backlog_and_finishes_after_silent
         await asyncio.gather(session.process_analyses(), session.analysis_queue.put(None))
 
     asyncio.run(run())
-    assert calls == [False, True]
-    assert [event["sequence"] for event in sent] == [1, 1]
+    assert calls == [(False, "questions")]
+    assert [event["sequence"] for event in sent] == [1]
 
 
 def test_continuous_audio_and_full_updates(backend):

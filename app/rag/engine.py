@@ -1,30 +1,19 @@
-import asyncio
-import logging
 from threading import Lock
-from time import monotonic
 
-from app.rag.enrichment import numbers_supported, question_text, reported_text
+from starlette.concurrency import run_in_threadpool
+
+from app.rag.catalog import QuestionCatalog, build_catalog
+from app.rag.dialogue import facet_for
 from app.rag.question_bank import (
     SYMPTOM_PRESENCE,
-    active_binding,
     contextual_question,
     estimate_question_is_open,
-    local_question,
-    matches_question_focus,
     relevant_question,
-    reported_protocol,
 )
-from app.rag.rules import SYMPTOM_PROTOCOLS, field_for
-from app.rag.schemas import (
-    Observation,
-    RagResult,
-    Recommendation,
-    Reference,
-)
+from app.rag.rules import SYMPTOM_PROTOCOLS
+from app.rag.schemas import Observation, RagResult, Recommendation, Reference
 from app.rag.state import update_state
 from app.rag.store import ManualStore
-
-logger = logging.getLogger(__name__)
 
 
 def conditions_met(binding, state):
@@ -50,15 +39,11 @@ def conditions_met(binding, state):
     return True
 
 
-def answered(question, state):
-    return field_answered(field_for(question), question.text, state)
-
-
 def field_answered(field, source_text, state):
     fact = state.fields.get(field, Observation())
     if fact.status != "confirmed":
         return False
-    return not (field == "breathing" and "정상" in source_text and fact.value == "present")
+    return fact.value != "present" or facet_for(field, source_text) != "quality"
 
 
 def estimated_questions(store, turns, symptoms, confirmed_codes):
@@ -102,7 +87,7 @@ class RagEngine:
             return self._store
 
     def warmup(self):
-        self.store()._load()
+        self.store()
 
     def recommend(
         self, turns, symptoms=(), previous=None, *, semantic=True, state=None, estimates=()
@@ -113,156 +98,108 @@ class RagEngine:
             return RagResult(
                 status="index_unavailable",
                 state=update_state(turns, [], previous),
+                questions_status="unavailable",
                 message=(
                     "매뉴얼 인덱스를 사용할 수 없습니다. PDF 인덱싱을 완료하고 서버를 재시작하세요."
                 ),
             )
-        rule_state = update_state(turns, store.questions) if state is not None or previous else None
-        state = state or update_state(turns, store.questions, previous)
+        catalog = getattr(store, "catalog", None)
+        if catalog is None:
+            catalog = QuestionCatalog(build_catalog(store.questions, store.bindings, []))
+        if state is None:
+            state = update_state(
+                turns, store.questions, previous, matcher=getattr(store, "question_matcher", None)
+            )
         protocols = set(state.protocol_ids)
-        confirmed_codes = {symptom.code for symptom in symptoms}
-        duplicates = confirmed_codes.intersection(symptom.code for symptom in estimates)
-        symptoms = [symptom for symptom in symptoms if symptom.code not in duplicates]
-        for symptom in symptoms:
-            protocol = SYMPTOM_PROTOCOLS.get(symptom.code)
-            if protocol:
-                # Classifier output remains an uncertain retrieval hypothesis.
-                key = f"protocol:{protocol}"
-                if key not in state.fields:
-                    state.fields[key] = Observation(
-                        status="uncertain", value="yes", origin="symptom_model"
-                    )
-                protocols.add(protocol)
-        current = rule_state or state
         urgent = any(
-            current.fields.get(field, Observation()).status == "uncertain"
-            or current.fields.get(field, Observation()).value == "absent"
+            state.fields.get(field, Observation()).status == "uncertain"
+            or state.fields.get(field, Observation()).value == "absent"
             for field in ("consciousness", "breathing")
         )
         if urgent:
             protocols.add("P08")
         state.protocol_ids = sorted(protocols)
-        scores = {}
-        retrieval = {
-            "mode": "structural",
-            "protocol_filter": ["INTRO", *state.protocol_ids],
-            "index_release": store.manifest["release"],
-        }
-        if self.settings.rag_llm_compact_request and not getattr(store, "semantic_ready", True):
-            semantic = False
-        if semantic and not urgent and reported_text(turns):
-            query = " ".join([c.label for c in symptoms] + [t.text for t in turns[-3:]])
-            try:
-                if not protocols:
-                    routes = store.search(
-                        query, [f"P{i:02}" for i in range(1, 34)], kind="protocol"
-                    )
-                    for chunk, distance in routes[:2]:
-                        if distance <= self.settings.rag_route_max_distance:
-                            protocol = chunk.source.protocol_id
-                            protocols.add(protocol)
-                            state.fields[f"protocol:{protocol}"] = Observation(
-                                status="uncertain", value="yes", origin="semantic_retrieval"
-                            )
-                    state.protocol_ids = sorted(protocols)
-                    retrieval["protocol_filter"] = ["INTRO", *state.protocol_ids]
-                hits = store.search(query, ["INTRO", *state.protocol_ids])
-                scores = {chunk.id: distance for chunk, distance in hits}
-                retrieval.update(mode="chroma_semantic_and_metadata", hit_count=len(hits))
-            except Exception as exc:
-                # No transcript, credentials, or upstream exception messages enter logs.
-                logger.warning("RAG semantic retrieval unavailable (%s)", type(exc).__name__)
-                retrieval["warning"] = "의미 검색 지연/오류로 원문 프로토콜 순서를 사용했습니다."
-        for question in store.questions:
-            if question.source.protocol_id in protocols:
-                state.fields.setdefault(field_for(question), Observation())
-        bindings = store.bindings
         candidates = []
-        for chunk in store.questions:
-            if chunk.source.protocol_id not in {"INTRO", *protocols}:
-                continue
-            binding = active_binding(
-                chunk, store.questions, bindings.get(chunk.source.question_id), state
-            )
-            if (
-                binding["review_reasons"]
-                or (urgent and binding["field"] not in {"location", "callback"})
-                or not relevant_question(chunk, binding, state)
-                or not conditions_met(binding, state)
-                or answered(chunk, state)
-            ):
-                continue
-            fact = state.fields.get(binding["field"], Observation())
-            if chunk.source.question_id in state.asked_question_ids and fact.status == "unknown":
-                continue
-            candidates.append((chunk, binding))
-        protocol_scores = {
-            protocol: min(
-                (
-                    scores[c.id]
-                    for c, _ in candidates
-                    if c.source.protocol_id == protocol and c.id in scores
-                ),
-                default=2.0,
-            )
-            for protocol in protocols
-        }
+        for protocol in ["INTRO", *state.protocol_ids]:
+            for entry in catalog.by_protocol.get(protocol, []):
+                field = entry.field
+                state.fields.setdefault(field, Observation())
+                if (
+                    entry.review_reasons
+                    or (urgent and field not in {"location", "callback"})
+                    or not relevant_question(entry, state)
+                    or not conditions_met({"conditions": entry.conditions}, state)
+                    or field_answered(field, entry.source_excerpt, state)
+                ):
+                    continue
+                fact = state.fields[field]
+                facet = (field, facet_for(field, entry.source_excerpt))
+                if facet in state._asked_facets and fact.status != "uncertain":
+                    continue
+                candidates.append(entry)
 
-        def rank(item):
-            chunk, binding = item
-            protocol = chunk.source.protocol_id
-            if binding["priority"] == 1:
+        def rank(entry):
+            protocol = entry.source.protocol_id
+            if entry.priority == 1:
                 group = 0
-            elif reported_protocol(state, protocol) and binding["priority"] < 4:
+            elif entry.field in {"location", "callback"}:
                 group = 1
-            elif protocol == "INTRO":
+            elif protocol != "INTRO" and entry.priority < 4:
                 group = 2
-            else:
+            elif protocol == "INTRO":
                 group = 3
-            return (
-                group,
-                binding["priority"],
-                0 if protocol == "P02" else 1 if protocol != "INTRO" else 2,
-                protocol_scores.get(protocol, 2.0),
-                protocol,
-                chunk.order,
-            )
+            else:
+                group = 4
+            return group, entry.priority
 
         candidates.sort(key=rank)
         selected = []
         used_fields = set()
-        screening = [] if urgent else estimated_questions(store, turns, estimates, confirmed_codes)
-        if "nausea_vomiting" in duplicates or any(
-            q.field == f"{SYMPTOM_PRESENCE}nausea_vomiting" for q in screening
-        ):
-            used_fields.add("vomiting")
-        for chunk, binding in candidates:
-            if binding["field"] in used_fields:
+        for entry in candidates:
+            field = entry.field
+            if field in used_fields:
                 continue
-            used_fields.add(binding["field"])
-            fact = state.fields.get(binding["field"], Observation())
+            used_fields.add(field)
+            uncertain = state.fields[field].status == "uncertain"
+            protocol_name = entry.protocol_name
             reason = (
                 "응답이 불확실하여 상담원 확인이 필요합니다."
-                if fact.status == "uncertain"
+                if uncertain
                 else "아직 확인되지 않은 필수 정보입니다."
-                if binding["priority"] <= 2
-                else f"{chunk.protocol_name} 프로토콜에서 아직 확인되지 않은 원문 질문입니다."
+                if entry.priority <= 2
+                else f"{protocol_name} 프로토콜에서 확인할 항목입니다."
             )
             selected.append(
                 Recommendation(
-                    question=contextual_question(local_question(chunk), binding["field"], state),
+                    question=contextual_question(entry.question, field, state),
                     reason=reason,
-                    related_symptom=chunk.protocol_name,
-                    priority=binding["priority"],
-                    source=chunk.source,
-                    source_excerpt=chunk.text,
-                    field=binding["field"],
-                    condition_text=chunk.condition_text,
+                    related_symptom=protocol_name,
+                    priority=entry.priority,
+                    source=entry.source,
+                    source_excerpt=entry.source_excerpt,
+                    field=field,
+                    condition_text=entry.condition_text,
+                    supporting_sources=[
+                        reference.source for reference in entry.supporting_evidence
+                    ],
                 )
             )
-            if len(selected) >= 18:
+            if len(selected) == (1 if urgent else 3):
                 break
-        selected[2:2] = screening
+        if not urgent:
+            confirmed_codes = {s.code for s in symptoms}
+            screening = estimated_questions(store, turns, estimates, confirmed_codes)
+            # Keep the existing model hypotheses as optional confirmation, below required items.
+            for question in screening:
+                if len(selected) == 3:
+                    break
+                if (
+                    question.field == f"{SYMPTOM_PRESENCE}nausea_vomiting"
+                    and "vomiting" in used_fields
+                ):
+                    continue
+                selected.append(question)
+
         instructions = [
             Reference(text=c.text, source=c.source)
             for c in store.chunks
@@ -286,223 +223,56 @@ class RagEngine:
             )
             if directive:
                 alerts.append(Reference(text=directive.text, source=directive.source))
-        message = "원문에 근거한 다음 질문입니다. 상담원이 원문과 환자 상태를 확인해 주세요."
-        if not selected:
-            message = (
-                "현재 상태에서 추천할 수 있는 미확인 원문 질문이 없거나 분기 근거가 부족합니다. "
-                "원문·검토 항목을 확인하세요."
-            )
+
+        message = (
+            "원문에 근거한 다음 질문입니다. 상담원이 원문과 환자 상태를 확인해 주세요."
+            if selected
+            else "추가로 확인할 후속 질문이 없거나 분기 근거가 부족합니다."
+        )
         if urgent:
             message = (
                 "즉시 상담원 확인이 필요한 원문 위험 조건입니다. "
                 "질문 응답이나 AI 처리를 기다리며 출동지령·응급처치 안내 절차를 지연시키지 마세요."
             )
-        result = RagResult(
+        disabled = self.settings.rag_llm_provider == "disabled"
+        return RagResult(
             status="ready" if selected else "insufficient_evidence",
             state=state,
-            questions=selected[: 1 if urgent else 3],
+            questions=selected,
+            questions_status="completed" if selected else "not_needed",
             safety_alerts=alerts,
             instruction_references=instructions,
             requires_immediate_operator_review=urgent,
             message=message,
-            retrieval=retrieval,
+            retrieval={
+                "mode": "question_catalog",
+                "protocol_filter": ["INTRO", *state.protocol_ids],
+                "index_release": store.manifest["release"],
+            },
             review_count=store.manifest["review_items"],
+            llm_status="disabled" if disabled else "not_requested",
+            summary_provider="disabled" if disabled else "pending",
         )
-        result._candidates = selected
-        if self.settings.rag_llm_provider == "disabled":
-            result.llm_status = "disabled"
-            result.summary_provider = "disabled"
-        return result
-
-    def question_context(self, result):
-        candidates = result._candidates or result.questions
-        fields = {q.field for q in candidates}
-        primaries = {q.source.question_id for q in candidates}
-        context = {}
-        sources = {}
-        for candidate in candidates:
-            if candidate.field.startswith(SYMPTOM_PRESENCE):
-                key = candidate.source.question_id
-                context[key] = {"text": candidate.source_excerpt, "field": candidate.field}
-                sources[key] = candidate.source
-        for chunk in self.store().questions:
-            if chunk.source.protocol_id not in {"INTRO", *result.state.protocol_ids}:
-                continue
-            binding = active_binding(
-                chunk,
-                self.store().questions,
-                self.store().bindings.get(chunk.source.question_id),
-                result.state,
-            )
-            if binding["field"] not in fields or binding["review_reasons"]:
-                continue
-            if (
-                not relevant_question(chunk, binding, result.state)
-                or not conditions_met(binding, result.state)
-                or answered(chunk, result.state)
-            ):
-                continue
-            # Primary candidates plus a bounded number of same-field source details.
-            field_count = sum(c["field"] == binding["field"] for c in context.values())
-            if chunk.source.question_id not in primaries and field_count >= 3:
-                continue
-            context[chunk.source.question_id] = {"text": chunk.text, "field": binding["field"]}
-            sources[chunk.source.question_id] = chunk.source
-        return context, sources
 
     async def refine(self, turns, result, symptoms=(), *, mode="combined", estimates=()):
         if self.settings.rag_llm_provider == "disabled":
-            from starlette.concurrency import run_in_threadpool
-
-            if (
-                result.status != "index_unavailable"
-                and not result.requires_immediate_operator_review
-                and result.retrieval.get("mode") != "chroma_semantic_and_metadata"
-            ):
-                return await run_in_threadpool(
-                    self.recommend,
-                    turns,
-                    symptoms,
-                    state=result.state.model_copy(deep=True),
-                    estimates=estimates,
-                )
-            result.llm_status = "disabled"
-            result.summary_provider = "disabled"
             return result
-        deadline = monotonic() + self.settings.rag_llm_timeout_seconds
-        from starlette.concurrency import run_in_threadpool
-
-        from app.rag.llm import RagLLM
-
         if self._llm is None:
+            from app.rag.llm import RagLLM
+
             self._llm = RagLLM(self.settings)
 
-        context, sources = {}, {}
-        if result.status != "index_unavailable" and mode != "summary":
-            if (
-                mode == "combined"
-                and not result.requires_immediate_operator_review
-                and result.retrieval.get("mode") != "chroma_semantic_and_metadata"
-            ):
-                result = await run_in_threadpool(
-                    self.recommend,
-                    turns,
-                    symptoms,
-                    state=result.state.model_copy(deep=True),
-                    estimates=estimates,
-                )
-            if mode == "questions" and (
-                result.requires_immediate_operator_review or not result.questions
-            ):
-                return result.model_copy(update={"questions": [], "questions_status": "not_needed"})
-            context, sources = await run_in_threadpool(self.question_context, result)
-        if mode == "questions" and not result.questions:
-            return result.model_copy(update={"questions_status": "not_needed"})
-        options = (
-            {"questions_only": True}
-            if mode == "questions"
-            else {"summary_only": True}
-            if mode == "summary"
-            else {}
-        )
-        enriched = await self._llm.enrich(turns, result, context, **options)
-        compact = (
-            self.settings.rag_llm_provider == "openai_compatible"
-            and self.settings.rag_llm_compact_request
-        )
-        refined = (
-            result.model_copy(deep=True)
-            if compact or result.status == "index_unavailable"
-            else self.recommend(
-                turns, symptoms, semantic=False, state=enriched.state, estimates=estimates
-            )
-        )
-        refined.retrieval = result.retrieval
-        refined.llm_status = enriched.status
-        refined.llm_error_code = enriched.error_code
-        refined.retry_after_seconds = enriched.retry_after_seconds
-        refined.llm_model = enriched.model
-        refined.summary_provider = (
-            "disabled"
-            if enriched.status == "disabled"
-            else "unavailable"
-            if enriched.status in ("unavailable", "not_configured", "partial")
-            else "pending"
-        )
-        if enriched.summary:
-            refined.summary = enriched.summary
-            refined.summary_provider = "llm"
-        if mode == "summary":
-            refined.questions = []
-            return refined
-        if mode == "questions":
-            refined.questions_status = (
-                "completed" if enriched.status == "completed" else "unavailable"
-            )
-            refined.summary_provider = "pending"
-        if result.requires_immediate_operator_review:
-            refined.requires_immediate_operator_review = True
-            refined.safety_alerts = result.safety_alerts
-            refined.message = result.message
-            refined.questions = refined.questions[:1]
-        if refined.requires_immediate_operator_review:
-            return refined
-        if ranking := enriched.ranking:
-            order = {key: i for i, key in enumerate(ranking)}
-            refined.questions.sort(key=lambda q: (q.priority, order.get(q.source.protocol_id, 999)))
-            for question in refined.questions:
-                question.selection_origin = "llm_ranking"
-        # Re-selection above removes newly confirmed fields before any rewrite is accepted.
-        conversation = " ".join(t.text for t in turns)
-
-        def apply_drafts(drafts, candidates, context, sources):
-            drafts = {q.candidate_id: q for q in drafts}
-            candidates = {q.source.question_id for q in candidates}
-            for question in refined.questions:
-                key = question.source.question_id
-                draft = drafts.get(key)
-                if not draft or key not in candidates or key not in draft.source_ids:
-                    continue
-                ids = list(dict.fromkeys(draft.source_ids))
-                if any(i not in context or context[i]["field"] != question.field for i in ids):
-                    continue
-                evidence = conversation + " " + " ".join(context[i]["text"] for i in ids)
-                if not numbers_supported(draft.question, evidence):
-                    continue
-                text = question_text(draft.question)
-                if (
-                    not text
-                    or text == question.source_excerpt
-                    or not matches_question_focus(question.field, text)
-                ):
-                    continue
-                question.question = contextual_question(text, question.field, refined.state)
-                # Keep the source/state-based local rationale. The model may
-                # paraphrase a question, but cannot add medical causal claims.
-                question.supporting_sources = [sources[i] for i in ids if i != key]
-                question.selection_origin = "llm_rewrite"
-
-        apply_drafts(enriched.questions, result._candidates or result.questions, context, sources)
-        missing = [q for q in refined.questions if q.selection_origin != "llm_rewrite"]
-        rewrite = getattr(self._llm, "rewrite_missing", None)
-        remaining = deadline - monotonic()
-        if (
-            missing
-            and enriched.status == "completed"
-            and rewrite
-            and remaining > 1
-            and not self.settings.rag_llm_compact_request
-        ):
-            repair_context, repair_sources = self.question_context(refined)
-            try:
-                repaired = await asyncio.wait_for(
-                    rewrite(turns, refined, missing, repair_context), timeout=remaining
-                )
-            except TimeoutError:
-                pass  # Keep the summary and the grounded source question.
-            else:
-                apply_drafts(repaired.questions, missing, repair_context, repair_sources)
-        return refined
+        if mode != "summary" and result.status != "index_unavailable":
+            if not result.requires_immediate_operator_review:
+                state = await self._llm.extract_answers(result.state, turns)
+                if state is not result.state:
+                    result = await run_in_threadpool(
+                        self.recommend, turns, symptoms, state=state, estimates=estimates
+                    )
+        if mode != "questions":
+            summary = await self._llm.summarize(turns, result)
+            result = result.model_copy(update=summary)
+        return result
 
     async def close(self):
         if self._llm is not None:

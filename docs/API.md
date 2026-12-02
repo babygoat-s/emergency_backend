@@ -317,4 +317,4 @@ JSON text 메시지:
 `gemini_configured`는 키 입력 여부를 나타내는 boolean이며, 실제 모델 실행이나 외부 API 호출 성공 여부를 나타내지는 않습니다.
 
 
-기본 로컬 LLM은 `rag.summary`의 요약과 매뉴얼 질문 문구를 생성합니다. 매뉴얼의 즉시 확인 조건과 원문 출처는 `rag.requires_immediate_operator_review`와 `rag.safety_alerts`로 반환합니다. 기존 클라이언트 호환을 위해 `rag.classification_references`는 빈 배열을 반환합니다.
+후속 질문은 추천 JSON과 대화 상태 규칙에서 고릅니다. 로컬 LLM은 규칙으로 해석하기 어려운 답변의 원문 인용을 찾고, 별도 요청에서 `rag.summary`를 작성합니다. 실시간에서는 질문이 요약보다 먼저 도착합니다. LLM을 끄거나 요약에 실패해도 근거가 확인된 질문을 반환합니다. 매뉴얼의 즉시 확인 조건과 원문 출처는 `rag.requires_immediate_operator_review`와 `rag.safety_alerts`로 반환합니다. 기존 클라이언트 호환을 위해 `rag.classification_references`는 빈 배열을 반환합니다.

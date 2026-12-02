@@ -51,11 +51,11 @@ def test_default_privacy_blocks_before_any_llm_request(monkeypatch):
     engine = RagEngine(settings)
     engine.store = lambda: None
     llm = RagLLM(settings)
-    llm._request = AsyncMock(side_effect=AssertionError("outbound request"))
+    llm._gemini_summary = AsyncMock(side_effect=AssertionError("outbound request"))
     result = SimpleNamespace(state=ConsultationState())
-    enriched = asyncio.run(llm.enrich([], result))
-    assert enriched.status == "privacy_blocked"
-    llm._request.assert_not_called()
+    enriched = asyncio.run(llm.summarize([Turn(id="private", text="가상 신고")], result))
+    assert enriched["llm_status"] == "privacy_blocked"
+    llm._gemini_summary.assert_not_called()
 
 
 def test_disabled_llm_stops_calls_even_when_cloud_policy_was_previously_enabled():
@@ -118,13 +118,10 @@ def test_local_llm_receives_original_turn_and_returns_grounded_analysis(monkeypa
         assert set(schema) == {"summary", "summary_turn"}
         assert "urgency" not in request_body["messages"][0]["content"]
         assert schema["summary_turn"]["enum"] == [turn.id]
-        assert json.loads(request_body["messages"][1]["content"])["conversation"] == [
-            [turn.id, turn.speaker, turn.text]
-        ]
+        assert json.loads(request_body["messages"][1]["content"])["rows"] == [[turn.id, turn.text]]
         content = {
             "summary": summary,
             "summary_turn": turn.id,
-            "urgency": "high",
         }
         return httpx.Response(
             200, json={"choices": [{"message": {"content": json.dumps(content)}}]}
@@ -136,11 +133,11 @@ def test_local_llm_receives_original_turn_and_returns_grounded_analysis(monkeypa
         lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
     )
     result = RagResult(status="ready", state=ConsultationState(), message="")
-    enriched = asyncio.run(RagLLM(settings).enrich([turn], result))
-    assert enriched.status == "completed"
-    assert enriched.model == "qwen3.5:4b"
-    assert enriched.summary == summary
-    assert "urgency" not in enriched.model_dump()
+    enriched = asyncio.run(RagLLM(settings).summarize([turn], result))
+    assert enriched["llm_status"] == "completed"
+    assert enriched["llm_model"] == "qwen3.5:4b"
+    assert enriched["summary"] == summary
+    assert "urgency" not in enriched
 
 
 def segments():

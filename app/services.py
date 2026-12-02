@@ -402,7 +402,6 @@ class AnalysisService:
                     result.rag = await self.rag.refine(
                         turns, result.rag, result.symptoms, **options
                     )
-                result.rag = result.rag.for_client()
                 result.manual_grounded = bool(result.rag.questions)
                 result.local_questions = [
                     Question(question=q.question, purpose=q.reason) for q in result.rag.questions
@@ -423,7 +422,7 @@ class AnalysisService:
                 )
             result.status = (
                 "completed"
-                if result.rag and result.rag.llm_status == "completed"
+                if result.rag and (mode == "questions" or result.rag.llm_status == "completed")
                 else "unavailable"
             )
             result.analysis_provider = "manual-rag"

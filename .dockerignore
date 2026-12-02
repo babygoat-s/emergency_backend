@@ -15,6 +15,7 @@
 !data/rag/current.json
 !data/rag/releases/*/manifest.json
 !data/rag/releases/*/bindings.json
+!data/rag/releases/*/recommendation_questions.json
 !data/rag/releases/*/chunks.json
 !data/rag/releases/*/sources/manual.pdf
 !data/rag/releases/*/sources/sop501.pdf

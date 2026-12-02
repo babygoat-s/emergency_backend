@@ -59,6 +59,8 @@ class ConsultationState(RagModel):
     fields: dict[str, Observation] = Field(default_factory=dict)
     protocol_ids: list[str] = Field(default_factory=list)
     asked_question_ids: list[str] = Field(default_factory=list)
+    _asked_facets: set[tuple[str, str]] = PrivateAttr(default_factory=set)
+    _answer_pairs: dict = PrivateAttr(default_factory=dict)
 
 
 class Quote(RagModel):
@@ -104,28 +106,6 @@ class RagResult(RagModel):
     questions_status: Literal["completed", "unavailable", "not_needed"] | None = None
     retry_after_seconds: float = 0
     llm_model: str | None = None
-    _candidates: list[Recommendation] = PrivateAttr(default_factory=list)
-
-    def for_client(self):
-        complete = (
-            self.questions_status == "completed"
-            if self.questions_status is not None
-            else self.llm_status == "completed" and self.summary_provider == "llm" and self.summary
-        )
-        questions = (
-            [q for q in self.questions if q.selection_origin == "llm_rewrite"] if complete else []
-        )
-        message = self.message
-        if not self.requires_immediate_operator_review and self.status != "index_unavailable":
-            if self.questions_status == "not_needed":
-                message = "추가로 확인할 후속 질문이 없습니다."
-            elif not complete and self.llm_status in {"not_requested", "pending"}:
-                message = "LLM 분석이 완료되면 후속 질문을 표시합니다."
-            elif not complete:
-                message = "LLM 분석을 완료하지 못해 후속 질문을 표시하지 않습니다."
-            elif not questions:
-                message = "검증을 통과한 후속 질문이 없습니다."
-        return self.model_copy(update={"questions": questions, "message": message})
 
 
 class RecommendRequest(RagModel):

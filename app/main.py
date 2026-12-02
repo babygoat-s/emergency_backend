@@ -30,7 +30,7 @@ def create_app(settings: Settings | None = None, service: AnalysisService | None
             await service.close()
 
     application = FastAPI(
-        title="119 긴급 음성 분석 API",
+        title="일링구 API",
         version="0.2.0",
         description=(
             "연속 PCM 실시간 분석과 파일 전체 분석을 제공합니다. "

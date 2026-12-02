@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app.audio import BYTES_PER_SECOND
+from app.audio import BYTES_PER_SECOND, AudioInput
 from app.errors import ServiceError
 from app.examples import example_analysis
 from app.main import create_app
@@ -16,7 +16,7 @@ from app.models.placeholders import SpeakerModel, SpeechModel, SymptomModel
 from app.models.wav2vec2_speakers import Wav2Vec2Diarizer
 from app.providers.whisper import WhisperTranscriber
 from app.realtime import RealtimeSession
-from app.schemas import StreamStart, Symptom, Transcript
+from app.schemas import AnalysisResponse, SpeakerSpan, StreamStart, Symptom, Transcript
 from app.services import AnalysisService
 from tests.conftest import FakeAnalyzer, FakeClassifier, FakeDiarizer, FakeTranscriber
 
@@ -126,7 +126,7 @@ def test_whisper_transcript_is_sent_before_slow_speaker_and_keeps_same_sequence(
         assert ws.receive_json()["type"] == "finished"
 
 
-def test_local_search_defers_embeddings_during_backlog_and_finishes_after_silent_tail(backend):
+def test_rules_only_realtime_finishes_after_silent_tail(backend):
     service = backend.service
     service.settings.rag_enabled = True
     service.settings.rag_llm_provider = "disabled"
@@ -134,8 +134,8 @@ def test_local_search_defers_embeddings_during_backlog_and_finishes_after_silent
     calls = []
     sent = []
 
-    async def complete(result, *, semantic=True):
-        calls.append(semantic)
+    async def complete(result, *, semantic=True, mode="combined"):
+        calls.append((semantic, mode))
         return result
 
     async def send(event):
@@ -151,8 +151,8 @@ def test_local_search_defers_embeddings_during_backlog_and_finishes_after_silent
         await asyncio.gather(session.process_analyses(), session.analysis_queue.put(None))
 
     asyncio.run(run())
-    assert calls == [False, True]
-    assert [event["sequence"] for event in sent] == [1, 1]
+    assert calls == [(False, "questions")]
+    assert [event["sequence"] for event in sent] == [1]
 
 
 def test_continuous_audio_and_full_updates(backend):
@@ -219,6 +219,62 @@ def test_realtime_koelectra_keeps_symptoms_from_earlier_utterances(backend):
         ws.send_json({"type": "finish"})
         while (event := ws.receive_json())["type"] != "finished":
             assert event["type"] == "update", event
+
+
+def test_split_speaker_results_cover_text_recovered_from_a_previous_empty_window(backend):
+    settings = backend.service.settings
+    settings.rag_enabled = True
+    settings.rag_llm_provider = "openai_compatible"
+    settings.rag_llm_compact_request = True
+    backend.service.diarizer = SimpleNamespace(
+        name="test-speaker",
+        diarize=lambda audio, state: [
+            SpeakerSpan(start=0, end=audio.duration_seconds, speaker_id="caller", role="caller")
+        ],
+    )
+    session = RealtimeSession(SimpleNamespace(), backend.service, StreamStart(type="start"))
+    first = AudioInput(pcm=PCM)
+    second = AudioInput(pcm=PCM, start_seconds=0.5)
+
+    async def process_early_audio():
+        session.speaker_queue.put_nowait(first)
+        session.speaker_queue.put_nowait(None)
+        await session.process_live_speakers()
+
+    asyncio.run(process_early_audio())
+    blank = AnalysisResponse(
+        transcript=Transcript(text="", provider="test"),
+        analysis_provider="test",
+    )
+    session.cumulative = session.accumulate(blank, first)
+    recovered = AnalysisResponse(
+        transcript=Transcript(
+            text="늦게 인식된 발화",
+            provider="test",
+            segments=[{"start": 0.1, "end": 0.4, "text": "늦게 인식된 발화"}],
+        ),
+        analysis_provider="test",
+    )
+    actual = session.accumulate(recovered, second, context_seconds=0.5)
+    assert actual.speakers.processed_until == 0.5
+    assert actual.transcript.segments[0].speaker == "caller"
+
+
+def test_split_symptoms_queue_keeps_newest_cumulative_input(backend):
+    settings = backend.service.settings
+    settings.rag_enabled = True
+    settings.rag_llm_provider = "openai_compatible"
+    settings.rag_llm_compact_request = True
+    session = RealtimeSession(SimpleNamespace(), backend.service, StreamStart(type="start"))
+    for sequence, text in enumerate(("두통", "두통과 어지럼", "두통과 어지럼 및 오심"), 1):
+        result = AnalysisResponse(
+            transcript=Transcript(text=text, provider="test"), analysis_provider="test"
+        )
+        session.enqueue_symptoms(sequence, {}, result)
+    assert session.symptom_queue.qsize() == 1
+    sequence, _, latest = session.symptom_queue.get_nowait()
+    assert sequence == 3
+    assert latest.transcript.text == "두통과 어지럼 및 오심"
 
 
 def test_configurable_three_second_window(backend):

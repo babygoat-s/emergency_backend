@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import ROOT, Settings
+from app.rag.catalog import CATALOG_NAME, write_catalog
 from app.rag.extract import extract_corpus, write_json
 from app.rag.rules import binding_for
 from app.rag.schemas import ManualChunk
@@ -42,6 +43,7 @@ def main():
         bindings[chunk.source.question_id] = binding_for(chunk, previous)
         previous = chunk
     write_json(path / "bindings.json", bindings)
+    write_catalog(path / CATALOG_NAME, chunks, bindings, result["documents"])
     binding_reviews = [
         {"question_id": key, "reasons": value["review_reasons"], "origin": "developer_rule"}
         for key, value in bindings.items()

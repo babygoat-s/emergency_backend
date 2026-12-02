@@ -43,6 +43,8 @@ class KoElectraClassifier:
             ) from exc
 
         try:
+            if torch.get_num_threads() != self.settings.torch_cpu_threads:
+                torch.set_num_threads(self.settings.torch_cpu_threads)
             checkpoint = torch.load(
                 ROOT / self.settings.symptom_model_path,
                 map_location="cpu",
@@ -107,35 +109,35 @@ class KoElectraClassifier:
                 padding=True,
                 return_tensors="pt",
             )
-            keys = (
-                [
-                    tuple(ids[mask.bool()].tolist())
-                    for ids, mask in zip(
-                        windows["input_ids"], windows["attention_mask"], strict=True
-                    )
-                ]
+            lengths = windows["attention_mask"].sum(dim=1).tolist()
+            right_pad = tokenizer.padding_side == "right"
+            indices = {}
+            for index, (ids, length) in enumerate(zip(windows["input_ids"], lengths, strict=True)):
+                # Left padding offsets positions and must stay in the cache key.
+                key = tuple(ids[:length].tolist()) if right_pad else (length, *ids.tolist())
+                indices.setdefault(key, index)
+            logits = (
+                {key: window_cache[key] for key in indices if key in window_cache}
                 if window_cache is not None
-                else list(range(len(windows["input_ids"])))
+                else {}
             )
-            logits = {
-                key: window_cache[key]
-                for key in keys
-                if window_cache is not None and key in window_cache
-            }
-            pending = [index for index, key in enumerate(keys) if key not in logits]
+            pending = sorted((key for key in indices if key not in logits), key=len)
+            batches = []
+            for key in pending:
+                if not batches or len(batches[-1]) == 4 or len(key) > 2 * len(batches[-1][0]):
+                    batches.append([])
+                batches[-1].append(key)
             with torch.inference_mode():
-                for offset in range(0, len(pending), 4):
-                    indices = pending[offset : offset + 4]
+                for batch in batches:
+                    rows = [indices[key] for key in batch]
+                    width = len(batch[-1]) if right_pad else windows["input_ids"].shape[1]
                     inputs = {
-                        key: values[indices]
-                        for key, values in windows.items()
-                        if key != "overflow_to_sample_mapping"
+                        name: values[rows, :width]
+                        for name, values in windows.items()
+                        if name != "overflow_to_sample_mapping"
                     }
                     cls = model["encoder"](**inputs).last_hidden_state[:, 0]
-                    logits.update(
-                        (keys[index], row.detach())
-                        for index, row in zip(indices, model["head"](cls), strict=True)
-                    )
+                    logits.update(zip(batch, model["head"](cls).detach(), strict=True))
                 scores = torch.stack(list(logits.values())).amax(dim=0).sigmoid().tolist()
             if window_cache is not None:
                 window_cache.clear()

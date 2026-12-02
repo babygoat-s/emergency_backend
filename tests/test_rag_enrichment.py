@@ -10,54 +10,33 @@ from langchain_core.runnables import RunnableLambda
 
 from app.config import Settings
 from app.rag.chain import GroundedChain
-from app.rag.enrichment import Extraction, question_text, supported_summary
-from app.rag.llm import SYSTEM, RagLLM, error_details, response_schema
-from app.rag.schemas import ConsultationState, RagResult, Turn
+from app.rag.enrichment import supported_summary
+from app.rag.llm import SUMMARY_SYSTEM, RagLLM, SummaryPatch, error_details, response_schema
+from app.rag.schemas import ConsultationState, Quote, RagResult, Turn
 
 
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        (
-            "환자가 쓰러져 있고 경련이 보고된 상태에서 현재 의식 여부를 확인해야 합니다. "
-            "환자분은 지금 의식이 또렷한 상태인가요?",
-            "환자분은 지금 의식이 또렷한 상태인가요?",
-        ),
-        (
-            "지금 어디에 계신가요? 연락 가능한 번호가 어떻게 되나요?",
-            "지금 어디에 계신가요? 연락 가능한 번호가 어떻게 되나요?",
-        ),
-        ("현재 의식 여부를 확인해야 합니다.", ""),
-        ("설명입니다.환자분은 지금 의식이 또렷한가요?", "환자분은 지금 의식이 또렷한가요?"),
-        ("체온이 38.5도인가요?", "체온이 38.5도인가요?"),
-    ],
-)
-def test_read_aloud_questions_exclude_explanatory_preambles(text, expected):
-    assert question_text(text) == expected
+def validate_summary(summary, evidence, turns):
+    return supported_summary(summary, [Quote.model_validate(item) for item in evidence], turns)
 
 
 def test_summary_requires_literal_evidence_and_no_unsupported_numbers():
     turns = [Turn(id="0", speaker="caller", text="열이 39도이고 토하고 머리가 아파요.")]
-    patch = Extraction(
-        summary="39도 발열과 구토, 두통이 보고되었습니다.",
-        summary_evidence=[{"turn_id": "0", "quote": turns[0].text}],
+    evidence = [{"turn_id": "0", "quote": turns[0].text}]
+    summary = "39도 발열과 구토, 두통이 보고되었습니다."
+    assert validate_summary(summary, evidence, turns) == summary
+    assert validate_summary("40도 발열입니다.", evidence, turns) is None
+    assert (
+        validate_summary("두통입니다.", [{"turn_id": "0", "quote": "없는 인용문"}], turns) is None
     )
-    assert supported_summary(patch, turns) == patch.summary
-    patch.summary = "40도 발열입니다."
-    assert supported_summary(patch, turns) is None
-    patch.summary = "두통입니다."
-    patch.summary_evidence[0].quote = "실제 발화에 없는 인용문"
-    assert supported_summary(patch, turns) is None
 
 
 def test_operator_question_cannot_ground_summary():
     turns = [Turn(id="0", speaker="operator", text="숨을 쉽니까?")]
-    patch = Extraction(
-        summary="호흡 상태가 확인되었습니다.",
-        summary_evidence=[{"turn_id": "0", "quote": turns[0].text}],
+    assert (
+        validate_summary("호흡 상태 확인", [{"turn_id": "0", "quote": turns[0].text}], turns)
+        is None
     )
-    assert supported_summary(patch, turns) is None
-    assert supported_summary(Extraction(summary="근거 없는 요약"), turns) is None
+    assert validate_summary("근거 없는 요약", [], turns) is None
 
 
 def test_summary_checks_all_reported_numbers_but_rejects_unreported_operator_presence():
@@ -65,13 +44,10 @@ def test_summary_checks_all_reported_numbers_but_rejects_unreported_operator_pre
         Turn(id="0", speaker="caller", text="환자는 35살입니다."),
         Turn(id="1", speaker="caller", text="두통이 있고 저는 환자와 함께 있어요."),
     ]
-    patch = Extraction(
-        summary="35세 환자의 두통이 보고되었습니다.",
-        summary_evidence=[{"turn_id": "1", "quote": "두통이 있고 저는 환자와 함께 있어요."}],
-    )
-    assert supported_summary(patch, turns) == patch.summary
-    patch.summary = "상담원이 환자와 함께 있습니다."
-    assert supported_summary(patch, turns) is None
+    evidence = [{"turn_id": "1", "quote": turns[1].text}]
+    summary = "35세 환자의 두통이 보고되었습니다."
+    assert validate_summary(summary, evidence, turns) == summary
+    assert validate_summary("상담원이 환자와 함께 있습니다.", evidence, turns) is None
 
 
 def test_wire_schema_is_compact_and_local_validation_stays_strict():
@@ -80,7 +56,7 @@ def test_wire_schema_is_compact_and_local_validation_stays_strict():
     assert all(k not in wire for k in ("$ref", "$defs", "maxLength", "maxItems", "minimum"))
     assert set(schema["required"]) == set(schema["properties"])
     with pytest.raises(ValueError):
-        Extraction.model_validate({"summary": "x" * 1501})
+        SummaryPatch.model_validate({"summary": "x" * 251, "summary_turn": "0"})
 
 
 @pytest.mark.parametrize("budget,deadline", [(6, 10), (12, 12)])
@@ -91,7 +67,10 @@ def test_langchain_gemini_deadline_preserves_provider_minimum(monkeypatch, budge
         lambda **kwargs: options.append(kwargs) or SimpleNamespace(),
     )
     chain = GroundedChain(
-        Settings(_env_file=None, rag_llm_attempt_timeout_seconds=budget), SYSTEM, response_schema()
+        Settings(_env_file=None, rag_llm_attempt_timeout_seconds=budget),
+        SUMMARY_SYSTEM,
+        response_schema(),
+        SummaryPatch,
     )
     chain.model("primary", "fake-key")
     assert options[0]["timeout"] == deadline
@@ -111,21 +90,23 @@ def test_native_langchain_prompt_model_and_parser_return_validated_output(monkey
 
             def respond(prompt):
                 seen.extend(prompt.to_messages())
-                return {"summary": "환자가 두통을 호소합니다.", "facts": []}
+                return {"summary": "환자가 두통을 호소합니다.", "summary_turn": "0"}
 
             return RunnableLambda(respond)
 
         def bind(self, **kwargs):
-            return RunnableLambda(lambda prompt: AIMessage(content='{"summary":"JSON 요약"}'))
+            return RunnableLambda(
+                lambda prompt: AIMessage(content='{"summary":"JSON 요약","summary_turn":"0"}')
+            )
 
     monkeypatch.setattr("app.rag.chain.ChatGoogleGenerativeAI", Model)
-    chain = GroundedChain(Settings(_env_file=None), SYSTEM, response_schema())
+    chain = GroundedChain(Settings(_env_file=None), SUMMARY_SYSTEM, response_schema(), SummaryPatch)
     raw = asyncio.run(chain.invoke("primary", "fake-key", {"source_context": {"q": "원문 근거"}}))
-    assert Extraction.model_validate_json(raw).summary == "환자가 두통을 호소합니다."
+    assert SummaryPatch.model_validate_json(raw).summary == "환자가 두통을 호소합니다."
     assert "원문 근거" in seen[1].content
     chain.schema_disabled.add("primary")
     raw = asyncio.run(chain.invoke("primary", "fake-key", {}))
-    assert Extraction.model_validate_json(raw).summary == "JSON 요약"
+    assert SummaryPatch.model_validate_json(raw).summary == "JSON 요약"
 
 
 class FakePipeline:
@@ -159,18 +140,18 @@ def llm_with_pipeline(responses, **kwargs):
 
 def test_503_switches_to_available_fallback_before_retrying_failed_model():
     llm = llm_with_pipeline([api_error(503), "{}"])
-    assert asyncio.run(llm._request("gemini", "fake-key", {})) == "{}"
+    assert asyncio.run(llm._gemini_summary("fake-key", {})) == "{}"
     assert [name for name, _ in llm._pipeline.calls] == ["primary", "secondary"]
     assert llm._last_model == "secondary"
     llm._pipeline.responses.append("{}")
-    asyncio.run(llm._request("gemini", "fake-key", {}))
+    asyncio.run(llm._gemini_summary("fake-key", {}))
     assert llm._pipeline.calls[-1][0] == "secondary"
 
 
 def test_transient_failures_retry_with_a_fixed_attempt_bound():
     llm = llm_with_pipeline([api_error(503) for _ in range(4)])
     with pytest.raises(ServerError):
-        asyncio.run(llm._request("gemini", "fake-key", {}))
+        asyncio.run(llm._gemini_summary("fake-key", {}))
     assert [name for name, _ in llm._pipeline.calls] == [
         "primary",
         "secondary",
@@ -181,18 +162,20 @@ def test_transient_failures_retry_with_a_fixed_attempt_bound():
 
 def test_schema_400_changes_format_once_other_400_never_retries(caplog):
     llm = llm_with_pipeline([api_error(400, "response_json_schema rejected"), "{}", "{}"])
-    asyncio.run(llm._request("gemini", "fake-key", {}))
-    asyncio.run(llm._request("gemini", "fake-key", {}))
+    asyncio.run(llm._gemini_summary("fake-key", {}))
+    asyncio.run(llm._gemini_summary("fake-key", {}))
     assert llm._pipeline.calls == [("primary", False), ("primary", True), ("primary", True)]
     llm = llm_with_pipeline(
-        [api_error(400, "SECRET_KEY PRIVATE_TRANSCRIPT")], gemini_api_key="SECRET_KEY"
+        [api_error(400, "SECRET_KEY PRIVATE_TRANSCRIPT")],
+        gemini_api_key="SECRET_KEY",
+        llm_privacy_mode="redacted_cloud",
+        llm_cloud_policy_acknowledged=True,
     )
     original = RagResult(status="insufficient_evidence", state=ConsultationState(), message="test")
-    enriched = asyncio.run(llm.enrich([Turn(id="0", text="PRIVATE_TRANSCRIPT")], original))
-    assert enriched.error_code == "INVALID_REQUEST"
-    assert enriched.status == "unavailable"
-    assert enriched.summary is None
-    assert enriched.retry_after_seconds > 0
+    enriched = asyncio.run(llm.summarize([Turn(id="0", text="PRIVATE_TRANSCRIPT")], original))
+    assert enriched["llm_error_code"] == "INVALID_REQUEST"
+    assert enriched["llm_status"] == "unavailable"
+    assert "summary" not in enriched
     assert len(llm._pipeline.calls) == 1
     assert "upstream_http=400" in caplog.text
     assert "SECRET_KEY" not in caplog.text
@@ -217,13 +200,12 @@ def test_application_timeout_stays_bounded_independent_of_provider_deadline():
         Settings(_env_file=None, rag_llm_provider="openai_compatible", rag_llm_timeout_seconds=0.01)
     )
 
-    async def slow(*args):
+    async def slow(*args, **kwargs):
         await asyncio.sleep(1)
         raise AssertionError("Application budget should cancel this request")
 
-    llm._request = slow
+    llm._local_request = slow
     original = RagResult(status="insufficient_evidence", state=ConsultationState(), message="test")
-    enriched = asyncio.run(llm.enrich([Turn(id="0", text="가상 증상")], original))
-    assert enriched.status == "unavailable"
-    assert enriched.error_code == "TIMEOUT"
-    assert enriched.retry_after_seconds == 0
+    enriched = asyncio.run(llm.summarize([Turn(id="0", text="가상 증상")], original))
+    assert enriched["llm_status"] == "unavailable"
+    assert enriched["llm_error_code"] == "TIMEOUT"

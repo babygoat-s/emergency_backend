@@ -33,6 +33,9 @@ dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.rag" = ["recommendation_questions.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

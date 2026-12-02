@@ -100,28 +100,26 @@ async def example():
     return example_analysis()
 
 
-@router.post("/rag/recommend", response_model=RagResult, summary="대화 기반 매뉴얼 후속 질문 추천")
+@router.post("/rag/recommend", response_model=RagResult, summary="대화 기반 상담 조언과 예시 질문")
 async def recommend_questions(payload: RecommendRequest, service: Service):
-    symptoms, estimates = [], []
-    if payload.use_llm:
-        symptoms, estimates = await service.text_question_symptoms(payload.conversation)
     try:
         result = await run_in_threadpool(
             service.rag.recommend,
             payload.conversation,
-            symptoms,
             previous=payload.previous_state,
-            estimates=estimates,
         )
     except ValueError as exc:
         raise ServiceError(
             422, "INVALID_CONVERSATION", "대화 ID 중복 또는 길이를 확인하세요."
         ) from exc
     if payload.use_llm:
+        estimates = await service.estimate_question_symptoms(payload.conversation)
         result = await service.rag.refine(
-            payload.conversation, result, symptoms, estimates=estimates
+            payload.conversation, result, estimates=estimates, include_advice=True
         )
-    return result.for_client()
+    else:
+        result.advice_status = "disabled"
+    return result
 
 
 @router.get("/rag/status", summary="원문 인덱스 및 검토 현황")

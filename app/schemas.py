@@ -118,6 +118,7 @@ class SpeakerAnalysis(StrictModel):
     available: bool = False
     provider: str | None = None
     segments: list[SpeakerSpan] = Field(default_factory=list)
+    processed_until: float | None = Field(default=None, ge=0)
 
 
 class AnalysisResponse(StrictModel):

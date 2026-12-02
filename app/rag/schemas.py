@@ -85,6 +85,7 @@ class Advice(RagModel):
     field: str
     text: str
     examples: list[str] = Field(default_factory=list, max_length=2)
+    suspected_symptom: str | None = None
 
 
 class Reference(RagModel):

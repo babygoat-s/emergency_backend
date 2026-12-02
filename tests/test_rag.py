@@ -167,11 +167,13 @@ def test_realtime_advice_uses_only_original_estimates_and_survives_summary(backe
                 "field": "symptom_presence:headache",
                 "text": "환자에게 두통이 동반되는지 확인하세요.",
                 "examples": [],
+                "suspected_symptom": "두통",
             },
             {
                 "field": "symptom_presence:dizziness",
                 "text": "환자에게 어지럼이 동반되는지 확인하세요.",
                 "examples": [],
+                "suspected_symptom": "어지러움",
             },
         ]
         socket.send_bytes(frame[: len(frame) // 2])
@@ -598,8 +600,8 @@ def test_realtime_cancels_inflight_advice_and_summarizes_final_tail(backend, eng
             assert questions["data"]["rag"]["summary"] is None
             assert questions["data"]["rag"]["questions"][0]["selection_origin"] == "developer_rule"
             socket.send_bytes(frame)
-            second = socket.receive_json()
-            assert (second["stage"], second["sequence"]) == ("audio", 2)
+            while (second := socket.receive_json())["stage"] != "audio" or second["sequence"] != 2:
+                assert second["type"] == "update"
             assert second_question_started.wait(2)
             socket.send_bytes(frame)
             while (third := socket.receive_json())["stage"] != "audio" or third["sequence"] != 3:
@@ -709,6 +711,7 @@ def test_reported_symptom_outranks_intake_even_without_model_labels(backend, eng
     turns = [caller("토했어요.")]
     preview = engine.preview_advice(turns, engine.recommend(turns))
     assert preview[0].field == "symptom_detail:nausea_vomiting"
+    assert preview[0].suspected_symptom is None
 
 
 def test_rag_503_after_finish_preserves_transcription_and_questions(backend, engine):

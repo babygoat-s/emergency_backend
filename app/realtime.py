@@ -18,7 +18,7 @@ from app.recognition_quality import (
     suspicious_transcript_runs,
     trusted_text,
 )
-from app.schemas import AnalysisResponse, Question, StreamStart
+from app.schemas import AnalysisResponse, Question, SpeakerAnalysis, StreamStart
 from app.services import AnalysisService, assign_speaker
 
 MIN_PAUSE_CHECK_BYTES = int(1.5 * BYTES_PER_SECOND)
@@ -57,8 +57,10 @@ class RealtimeSession:
         # Keep that bounded recording in memory instead of closing the socket
         # when a brief CPU stall fills a four-window queue.
         self.audio_queue = asyncio.Queue()
-        self.symptom_queue = asyncio.Queue(maxsize=0 if self.split_analysis else 1)
+        # One pending cumulative snapshot, with a separate slot for the end marker.
+        self.symptom_queue = asyncio.Queue(maxsize=2)
         self.speaker_queue = asyncio.Queue()
+        self.live_speakers = SpeakerAnalysis(processed_until=0.0)
         self.rules_queue = asyncio.Queue(maxsize=1)
         self.analysis_queue = asyncio.Queue(maxsize=1)
         self.recording_stopped = asyncio.Event()
@@ -246,18 +248,24 @@ class RealtimeSession:
             s.model_copy(update={"start": s.start + stt_offset, "end": s.end + stt_offset})
             for s in transcript.segments
         ]
-        speakers = current.speakers.model_copy(deep=True)
-        speakers.segments = (previous.speakers.segments if previous else []) + [
-            s.model_copy(
-                update={"start": s.start + audio.start_seconds, "end": s.end + audio.start_seconds}
-            )
-            for s in speakers.segments
-        ]
-        if previous:
-            speakers.available = previous.speakers.available or speakers.available
-            speakers.provider = speakers.provider or previous.speakers.provider
-        if context_seconds:
-            # Recovered speech can start in the previous window, whose speaker spans are retained.
+        if self.split_analysis:
+            speakers = self.live_speakers
+        else:
+            speakers = current.speakers.model_copy(deep=True)
+            speakers.segments = (previous.speakers.segments if previous else []) + [
+                s.model_copy(
+                    update={
+                        "start": s.start + audio.start_seconds,
+                        "end": s.end + audio.start_seconds,
+                    }
+                )
+                for s in speakers.segments
+            ]
+            if previous:
+                speakers.available = previous.speakers.available or speakers.available
+                speakers.provider = speakers.provider or previous.speakers.provider
+        if self.split_analysis or context_seconds:
+            # Recovered words can start before the current input window.
             for segment in segments:
                 assign_speaker(segment, speakers.segments, speakers.available)
         transcript.segments = (previous.transcript.segments if previous else []) + segments
@@ -300,14 +308,13 @@ class RealtimeSession:
         return result.transcript.text, result.transcript.revision
 
     def enqueue_symptoms(self, sequence, window, result):
-        item = (sequence, window, result)
-        if not self.split_analysis:
-            self.enqueue_latest(self.symptom_queue, item)
-            return
-        key = self.transcript_key(result)
-        if key != self.last_symptom_input:
+        if self.split_analysis:
+            key = self.transcript_key(result)
+            if key == self.last_symptom_input:
+                return
             self.last_symptom_input = key
-            self.symptom_queue.put_nowait((sequence, window, result.model_copy()))
+            result = result.model_copy()
+        self.enqueue_latest(self.symptom_queue, (sequence, window, result))
 
     async def send_update(self, stage, sequence, window, result, error=None):
         if (
@@ -375,6 +382,8 @@ class RealtimeSession:
                 "start": audio.start_seconds,
                 "end": audio.start_seconds + audio.duration_seconds,
             }
+            if self.split_analysis:
+                self.speaker_queue.put_nowait(audio)
             backlog_seconds = self.total_bytes / BYTES_PER_SECOND - window["end"]
             catching_up = (
                 use_context
@@ -437,8 +446,6 @@ class RealtimeSession:
             await self.send_update("audio", sequence, window, result)
             if has_speech:
                 self.enqueue_symptoms(sequence, window, result)
-                if self.split_analysis:
-                    self.speaker_queue.put_nowait(audio)
                 if self.split_analysis and not self.recording_stopped.is_set():
                     key = self.transcript_key(result)
                     if key != self.last_question_input:
@@ -629,34 +636,42 @@ class RealtimeSession:
                 logger.warning(
                     "Optional realtime speaker analysis failed (type=%s)", type(exc).__name__
                 )
-                continue
-            if not spans or not self.cumulative:
-                continue
-            if any(span.end > audio.duration_seconds + 0.01 for span in spans):
-                continue
-            current = self.cumulative
+                spans = None
+            if spans and any(span.end > audio.duration_seconds + 0.01 for span in spans):
+                spans = None
             offset = audio.start_seconds
-            speakers = current.speakers.model_copy(
+            end = offset + audio.duration_seconds
+            previous = self.live_speakers
+            speakers = previous.model_copy(
                 update={
-                    "available": True,
-                    "provider": self.service.diarizer.name,
-                    "segments": current.speakers.segments
+                    "available": previous.available or spans is not None,
+                    "provider": self.service.diarizer.name
+                    if spans is not None
+                    else previous.provider,
+                    "processed_until": end,
+                    "segments": previous.segments
                     + [
                         span.model_copy(
                             update={"start": span.start + offset, "end": span.end + offset}
                         )
-                        for span in spans
+                        for span in spans or ()
                     ],
                 }
             )
+            # Speaker inference can complete before STT has produced a snapshot.
+            self.live_speakers = speakers
+            current = self.cumulative
+            if current is None or offset >= (current.transcript.duration_seconds or 0):
+                continue
             segments = current.transcript.segments.copy()
-            for index, segment in enumerate(segments):
-                if segment.end > offset and segment.start < offset + audio.duration_seconds:
-                    segment = segment.model_copy()
-                    assign_speaker(segment, speakers.segments, True)
-                    segments[index] = segment
+            if spans:
+                for index, segment in enumerate(segments):
+                    if segment.end > offset and segment.start < end:
+                        segment = segment.model_copy()
+                        assign_speaker(segment, speakers.segments, speakers.available)
+                        segments[index] = segment
             transcript = current.transcript.model_copy(
-                update={"segments": segments, "diarization_available": True}
+                update={"segments": segments, "diarization_available": speakers.available}
             )
             self.cumulative = current.model_copy(
                 update={"transcript": transcript, "speakers": speakers}

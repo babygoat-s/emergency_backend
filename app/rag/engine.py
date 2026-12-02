@@ -336,7 +336,7 @@ class RagEngine:
             *preferred,
             *(index for index in selected if index not in preferred_set),
         ]
-        result.advice = advice_with_examples(options, prioritized, candidates)
+        result.advice = advice_with_examples(options, prioritized, candidates, estimates=estimates)
         result.advice_status = "completed"
 
     async def close(self):

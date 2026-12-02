@@ -126,8 +126,9 @@ def advice_options(turns, result, candidates, estimates):
     return options, preferred
 
 
-def advice_with_examples(options, checks, candidates):
+def advice_with_examples(options, checks, candidates, *, estimates=()):
     topics = list(options.items())
+    suspected = {f"{SYMPTOM_PRESENCE}{estimate.code}": estimate.label for estimate in estimates}
     advice = []
     used_checks = set()
     for index in dict.fromkeys(checks):
@@ -152,7 +153,14 @@ def advice_with_examples(options, checks, candidates):
                 examples.setdefault(normalized(entry.question), entry.question)
             if len(examples) == 2:
                 break
-        advice.append(Advice(field=field, text=text, examples=list(examples.values())))
+        advice.append(
+            Advice(
+                field=field,
+                text=text,
+                examples=list(examples.values()),
+                suspected_symptom=suspected.get(field),
+            )
+        )
         if len(advice) == 2:
             break
     return advice

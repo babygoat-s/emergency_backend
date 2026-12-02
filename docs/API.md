@@ -7,15 +7,16 @@
 | 분석 설정 조회 | GET | `/api/v1/analysis/config` |
 | 고정 분석 예시 조회 | GET | `/api/v1/analysis/example` |
 | 서버 상태 확인 | GET | `/api/v1/health` |
-| 텍스트 상담 후속 질문 | POST | `/api/v1/rag/recommend` |
+| 텍스트 상담 조언과 예시 질문 | POST | `/api/v1/rag/recommend` |
+| Google 로그인 세션 검증 | GET | `/api/v1/auth/session` |
 | 매뉴얼 인덱스 현황 | GET | `/api/v1/rag/status` |
 | 인덱싱한 근거 PDF | GET | `/api/v1/rag/sources/{document_id}` |
 
-RAG 요청·응답 필드와 실행 예시는 [RAG 문서](RAG.md)에 있습니다. `RAG_ENABLED=true`에서 파일·실시간 응답은 `rag`에 원문 질문·상태·근거를 포함합니다. `manual_grounded`는 실제 근거 질문이 있을 때 true이며, `analysis.recommended_questions`도 같은 근거에 연결된 LLM 질문을 사용합니다. 근거가 부족하면 질문 목록이 비어 있을 수 있습니다. RAG의 긴급·응급·비응급은 오래된 원문의 연구용 참고 분류이며 의료 전문가 검증이 필요합니다.
+RAG 요청·응답 필드와 실행 예시는 [RAG 문서](RAG.md)에 있습니다. `RAG_ENABLED=true`인 파일·실시간 응답은 `rag`에 상담 조언, 대화 상태, 원문 근거를 포함합니다. `manual_grounded`는 원문 근거 질문 또는 매뉴얼에서 찾은 예시 질문이 있을 때 `true`입니다. `analysis.recommended_questions`는 호환용 질문 배열입니다. 운영의 Google 로그인 세션과 분석 요청에는 Google ID 토큰이 필요합니다.
 
 ## 현재 개인정보·AI 설정
 
-기본 실행 환경은 로컬 Ollama를 사용한다. 모델 호출에 실패한 경우 전사·증상·매뉴얼 확인 경고를 반환하며 후속 질문 배열은 비어 있다. `RAG_LLM_PROVIDER=disabled`를 설정한 경우 파일/실시간 응답의 `analysis`는 null이며 `rag.summary_provider`와 `rag.llm_status`는 disabled다.
+운영 환경은 로컬 Ollama를 사용합니다. 모델 호출이 실패해도 전사와 증상 분류는 계속 처리하며, 대화 근거가 충분하면 확인 항목 규칙만으로 조언을 제시할 수 있습니다. `RAG_LLM_PROVIDER=disabled`일 때는 LLM 조언과 요약을 생략합니다.
 
 설정 응답에는 `llm_privacy_mode`, `llm_local_configured`, `llm_external_enabled`, `llm_features_enabled`를 추가했다. 이 정보가 없는 구버전 서버에는 프런트엔드가 고정 예시 외 입력을 보내지 않는다. `llm_local_configured`는 설정 유무이며 모델 품질·가용성 보장이 아니다.
 
@@ -36,7 +37,7 @@ RAG 요청·응답 필드와 실행 예시는 [RAG 문서](RAG.md)에 있습니�
 
 ### Response body
 
-성공(200)은 파일 전체를 분석한 `AnalysisResponse`를 반환합니다. 아래는 로컬 증상 분류기와 화자 모델이 설정되지 않아 Gemini가 증상 추출도 담당하는 구성의 예시입니다.
+성공(200)은 파일 전체를 분석한 `AnalysisResponse`를 반환합니다. 운영의 로컬 RAG 경로에서는 `symptoms`에 화면용 KoELECTRA 결과, `rag.advice`에 상담 조언, `rag.summary`에 검증된 요약이 들어갑니다. 아래 JSON은 `RAG_ENABLED=false`이고 외부 분석이 허용된 레거시 Gemini 경로의 응답 예시입니다.
 
 ```json
 {
@@ -135,7 +136,9 @@ RAG 요청·응답 필드와 실행 예시는 [RAG 문서](RAG.md)에 있습니�
 | `symptom_provider` | string 또는 `null` |
 | `analysis_provider` | string; 설정된 분석 모델에 따라 달라짐 |
 | `manual_grounded` | 원문 근거 질문이 있을 때 `true` |
-| `rag` | RAG 상태·질문·근거·검토 정보 또는 `null` |
+| `rag` | 상담 조언·요약·대화 상태·매뉴얼 근거·검토 정보 또는 `null` |
+| `rag.advice` | 최대 2개. 각 항목은 `field`, `text`, `examples`(0~2개), `suspected_symptom`(문자열 또는 `null`) |
+| `rag.advice_status` | `pending`, `completed`, `unavailable`, `disabled` |
 | `requires_operator_review` | `true` |
 | `warnings` | string 배열 |
 
@@ -201,7 +204,7 @@ JSON text 메시지:
 | --- | --- |
 | 준비 | `type="ready"`, `encoding="pcm_s16le"`, `sample_rate=16000`, `channels=1`, `window_seconds=number` (전사 구간의 최대 길이), `max_frame_bytes=32000` |
 | 음성 처리 결과 | `type="update"`, `stage="audio"`, `sequence=integer`, `window={start:number,end:number}`, `data=AnalysisResponse` |
-| 먼저 표시할 전사 | `type="update"`, `stage="transcript"`, 이어지는 `audio`와 같은 `sequence` 및 `window`. 화자 분류나 매뉴얼 검색이 진행 중일 때 Whisper의 누적 전사를 먼저 반환. `audio`가 같은 발화의 화자와 질문을 갱신함 |
+| 먼저 표시할 전사 | `type="update"`, `stage="transcript"`, 이어지는 `audio`와 같은 `sequence` 및 `window`. 화자 분류나 매뉴얼 검색이 진행 중일 때 Whisper의 누적 전사를 먼저 반환. `audio`가 같은 발화의 화자를 갱신함 |
 | 로컬 증상 결과 | `type="update"`, `stage="symptoms"`, 같은 `sequence`와 `window`, `data.symptom_provider`가 분류기를 식별하며 `data.symptoms`가 비어 있을 수 있음. 분류 실패 시 `error` 필드를 포함하며 상황 분석은 계속됨 |
 | 상황 분석 결과 | `type="update"`, `stage="analysis"`, `sequence=integer`, `window={start:number,end:number}`, `data=AnalysisResponse`; 실패 시 `error={code:string,message:string}` 추가 |
 | 정상 종료 | `type="finished"`, `windows_processed=integer`, `duration_seconds=number` |
@@ -209,9 +212,9 @@ JSON text 메시지:
 
 `data`는 파일 분석의 `AnalysisResponse`와 같은 구조입니다. `sequence`는 입력 구간 번호이며 같은 구간의 `audio`와 `analysis`는 같은 번호입니다. 서로 다른 구간의 응답은 순서가 바뀔 수 있습니다. `window.start/end`와 모든 발화 시간은 세션 시작 기준 초입니다.
 
-`audio` 단계는 `analysis=null`이며 새 발화가 있으면 `status=pending`, 없으면 `status=no_speech`입니다. 전사와 화자 구간은 누적됩니다. 경계에서 복구한 전사 타임스탬프는 직전 `window`에 걸칠 수 있습니다. 로컬 Ollama 모드의 녹음 중 `analysis` 이벤트는 별도로 검증된 질문을 반환하고 `rag.summary`는 null입니다. `rag.questions_status`는 질문 작업 상태이며, 질문 작업이 실패하면 `rag.questions`와 `local_questions`는 비어 있습니다. 증상 분류는 녹음 중 전사가 갱신될 때마다 `symptoms` 이벤트로 반환합니다. `finish` 이후 마지막 음성까지 전사와 화자 분류를 처리한 뒤 최종 `analysis` 이벤트에 요약을 반환합니다. 녹음 중 검증된 후속 질문 중 마지막 전사에서도 유효한 질문은 요약 결과에 함께 반환합니다. 전사와 매뉴얼 확인 경고는 개별 LLM 호출 상태와 독립적으로 반환됩니다.
+`audio` 단계의 전사와 화자 구간은 누적됩니다. 경계에서 복구한 타임스탬프는 직전 `window`에 걸칠 수 있습니다. 실시간 RAG는 녹음 중 최신 누적 전사에 대한 상담 조언을 `analysis` 이벤트의 `data.rag.advice`로 보냅니다. 증상은 `symptoms` 이벤트로 전달합니다. `finish` 이후에는 남은 전사·화자 처리를 마치고 최종 요약을 보냅니다. 프런트엔드는 이전에 표시한 상담 조언을 유지합니다.
 
-녹음 중 상황 분석은 `realtime_analysis_min_interval_seconds` 이상의 간격으로 최신 누적 전사를 사용합니다. Gemini 503 이후에는 대기 시간이 지난 뒤 최신 전사를 한 번 재시도하므로 같은 `sequence`의 `analysis` 이벤트가 오류와 성공으로 각각 도착할 수 있습니다. 종료 시 503 대기가 남아 있으면 기본 질문을 남기고 `finished`를 반환합니다.
+레거시 Gemini 상황 분석은 `realtime_analysis_min_interval_seconds` 이상의 간격으로 최신 누적 전사를 사용합니다. RAG의 조언·종료 요약은 설정 및 요청 모드에 따라 별도로 처리됩니다.
 
 준비 응답 예시:
 

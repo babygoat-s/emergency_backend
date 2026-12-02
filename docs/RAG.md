@@ -27,7 +27,7 @@ if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 
 PDF 추출만 검토하려면 인덱싱 명령에 `--extract-only`를 붙입니다. 완료된 인덱스만 `current.json`으로 공개합니다. 인덱싱 중 오류가 나면 기존 공개 버전을 계속 사용할 수 있습니다. PDF·임베딩·규칙을 갱신한 후 다시 인덱싱하고 서버를 재시작하세요.
 
-프런트엔드는 `emergency_frontend`에서 `npm install`, `npm run dev`로 실행합니다. **대화 입력**에 줄마다 `신고자:` 또는 `상담원:` 접두어와 대화를 입력한 뒤 추천 버튼을 누릅니다. 파일·실시간 녹음은 전사에 같은 RAG 경로를 적용합니다. 화면과 다운로드에는 상담 조언과 예시 질문을 표시합니다. 질문의 출처 정보는 백엔드에서 관리합니다.
+프런트엔드는 `emergency_frontend`에서 `npm install`, `npm run dev`로 실행합니다. 텍스트로 시험하려면 아래의 `POST /api/v1/rag/recommend`에 화자별 대화를 보냅니다. 파일·실시간 녹음은 전사에 같은 RAG 경로를 적용합니다. 화면과 다운로드에는 상담 조언과 예시 질문을 표시합니다. 질문의 출처 정보는 백엔드에서 관리합니다.
 
 ## 환경변수
 
@@ -84,13 +84,13 @@ Gemini에 전달하는 HTTP deadline은 최소 10초입니다. 이보다 짧으�
 
 ## 상담 상태와 추천
 
-조언 단계에서는 상담 내용과 원본 KoELECTRA 추정으로 지금 확인할 항목을 최대 두 개 고릅니다. 신고에서 직접 확인된 증상은 세부 상태를, 신고에 나오지 않은 추정 증상은 유무를 확인합니다. 화면용 증상 분류는 별도 경로에서 처리합니다. 증상과 관련된 조언을 우선 배치하고 위치나 신고 경위는 남는 자리에 표시합니다. 서버는 선택한 항목을 확인 조언으로 표시하고, 적용 조건을 통과한 같은 항목의 질문을 추천 JSON에서 최대 두 개 조회합니다. 검색 결과가 없는 항목은 조언만 표시합니다. 화면과 다운로드에는 예시 질문 문장만 포함합니다.
+조언 단계에서는 상담 내용과 원본 KoELECTRA 추정으로 지금 확인할 항목을 최대 두 개 고릅니다. 신고에서 직접 확인된 증상은 세부 상태를, 신고에 나오지 않은 추정 증상은 유무를 확인합니다. 화면용 증상 분류는 별도 모델로 처리합니다. 원본 모델이 추정한 증상을 확인할 때는 `suspected_symptom`이 설정되며, 화면에는 ‘의심 증상’으로 표시합니다. 증상과 관련된 조언을 우선 배치하고 위치나 신고 경위는 남는 자리에 표시합니다. 서버는 선택한 항목을 확인 조언으로 표시하고, 적용 조건을 통과한 같은 항목의 질문을 추천 JSON에서 최대 두 개 조회합니다. 검색 결과가 없는 항목은 조언만 표시합니다. 화면과 다운로드에는 예시 질문 문장만 포함합니다.
 
 전체 대화 이력을 매번 전달합니다. 선택적으로 직전 `state`를 `previous_state`로 보낼 수 있습니다. 발화 ID는 이력 안에서 고유해야 합니다. 상태에는 `confirmed`, `unknown`, `uncertain`과 원문 증거·발화 ID·추출 출처를 기록합니다. `confirmed`는 대화에서 명시적으로 보고됐다는 뜻입니다. 모델의 증상 예측은 `uncertain`인 동반 증상 확인 후보로 활용합니다.
 
 추천은 위험 조건 확인, 미확인 필수 정보, 주증상 핵심 질문, 추가 확인 순서입니다. 확인된 항목과 이미 묻고 답변을 기다리는 질문은 제외합니다. 불확실·충돌하는 응답은 재확인할 수 있습니다. 현재 상태에서 평가 가능한 분기만 통과시킵니다. 근거 질문이 부족하면 0개와 `insufficient_evidence`를 반환합니다.
 
-의식·호흡이 없거나 불확실하게 보고되면 도입부 원문과 SOP를 근거로 `requires_immediate_operator_review=true`를 반환합니다. 질문은 최대 1개이며 상담원이 출동지령·응급처치 안내 절차를 지연시키지 않도록 경고합니다. 이는 원문의 위험 조건 확인을 보조하는 개발 규칙이며 자동 출동 결정이 아닙니다.
+의식·호흡이 없거나 불확실하게 보고되면 도입부 원문과 SOP를 근거로 `requires_immediate_operator_review=true`를 반환합니다. 호환 질문은 최대 1개이며 원문 위험 조건과 검토 여부는 API 필드에 남습니다. 이는 원문의 위험 조건 확인을 보조하는 개발 규칙이며 자동 출동 결정이 아닙니다.
 
 상담원 질문과 바로 다음 답변을 확인 항목으로 연결합니다. 화자 정보가 없는 STT 발화에 질문과 답이 함께 담기면 문장 경계를 사용합니다. 답변 대상이나 긍정·부정이 모호하면 미확정으로 둡니다. 의식·호흡의 존재 여부와 정상 상태 여부는 구분합니다.
 
@@ -98,7 +98,7 @@ Gemini에 전달하는 HTTP deadline은 최소 10초입니다. 이보다 짧으�
 
 요약은 신고 발화에서 별도 프롬프트로 작성합니다. 근거 발화 ID와 수치를 검증한 경우 `summary_provider=llm`을 반환합니다. 질문 문구와 이유는 추천 데이터와 대화 상태를 사용합니다. `source_excerpt`에 질문 원문을, `supporting_sources`에 보조 출처를 함께 제공합니다.
 
-`SYMPTOM_MODEL_PATH`는 화면에 표시할 증상 분류 모델입니다. `SYMPTOM_ESTIMATOR_MODEL_PATH`에 별도 KoELECTRA 체크포인트를 지정하면 신고자 발화에서 상담 조언에 사용할 증상 후보를 찾습니다. 두 모델에서 겹치거나 대화에서 이미 언급된 증상은 추정 질문에서 제외합니다. 나머지 후보는 관련 매뉴얼의 범주와 PDF 페이지를 출처로 연결하고, 우선순위가 높은 기존 매뉴얼 질문 뒤에 배치합니다. 추정 결과의 용도는 후속 질문 추천입니다. 추정 모델에 오류가 나면 기존 매뉴얼 질문을 계속 처리합니다.
+`SYMPTOM_MODEL_PATH`는 화면에 표시할 증상 분류 모델입니다. `SYMPTOM_ESTIMATOR_MODEL_PATH`에 별도 KoELECTRA 체크포인트를 지정하면 신고자 발화에서 상담 조언에 사용할 증상 후보를 찾습니다. 조언 단계는 화면용 분류 점수를 사용하지 않습니다. 신고에서 이미 확인된 증상은 세부 정보의 확인 대상으로 사용하고, 신고에 없는 추정 증상은 유무 확인 대상으로 사용합니다. 추정 모델이 실패하면 대화 근거로 조언을 계속 처리합니다.
 
 현장 안전 질문은 교통사고·가스 누출 등 신고에서 확인된 현장 위험이나 안전 여부가 명시적으로 불확실한 경우에 사용합니다. 위험 상태와 필수 위치·회신 번호를 확인한 뒤 신고 증상에 맞는 질문을 우선합니다. 질문의 PDF 원문과 쪽수는 표시 문구와 함께 보존합니다.
 
@@ -119,7 +119,7 @@ Gemini에 전달하는 HTTP deadline은 최소 10초입니다. 이보다 짧으�
 }
 ```
 
-응답 `questions`는 0~3개이고 각각 `question`, `reason`, `related_symptom`, `priority`, `field`, `source`, `source_excerpt`, `supporting_sources`, `selection_origin`을 포함합니다. `source`의 식별자는 내부 근거 검증과 API 호환성을 위해 보존하며 사용자 화면과 다운로드에는 표시하지 않습니다. `summary`, `summary_provider`, `state`, `safety_alerts`, `classification_references`, `instruction_references`, `research_notice`, `retrieval`, `llm_status`, `llm_error_code`도 반환합니다. 인덱스가 없으면 `index_unavailable`입니다.
+화면에 사용하는 응답은 `advice`(최대 2개)와 `advice_status`입니다. 각 조언은 `field`, `text`, `examples`(0~2개), `suspected_symptom`을 담습니다. 호환 필드인 `questions`는 0~3개이고 각각 `question`, `reason`, `related_symptom`, `priority`, `field`, `source`, `source_excerpt`, `supporting_sources`, `selection_origin`을 포함합니다. `source`의 식별자는 내부 근거 검증과 API 호환성을 위해 보존하며 사용자 화면과 다운로드에는 표시하지 않습니다. `summary`, `summary_provider`, `state`, `safety_alerts`, `classification_references`, `instruction_references`, `research_notice`, `retrieval`, `llm_status`, `llm_error_code`도 반환합니다. 인덱스가 없으면 `index_unavailable`입니다.
 
 `GET /api/v1/rag/status`로 버전·33개 범주·추출/검토 개수를 확인합니다. `GET /api/v1/rag/sources/manual#page=8`처럼 인덱싱한 원문을 열 수 있습니다. 기존 파일·실시간 응답의 `rag` 필드에 같은 결과가 포함됩니다. `manual_grounded=true`는 질문이 해당 원문에 연결됐다는 의미이며 현행 의료 지침 검증을 의미하지 않습니다.
 

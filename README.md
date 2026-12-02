@@ -1,6 +1,6 @@
 # 일링구 백엔드
 
-FastAPI 기반 음성 분석 및 매뉴얼 근거 후속 질문 추천 서버입니다. 매뉴얼은 로컬에 인덱싱하고 질문 추천에는 전용 JSON을 사용합니다. 대화·음성·상담 상태는 요청 메모리에서 처리합니다. Vite + React 프런트엔드는 형제 폴더인 `emergency_frontend`에 있습니다. 파일·실시간 음성과 텍스트 대화를 지원하며, 요청·응답 계약은 [API 명세서](docs/API.md)에 정리했습니다.
+[일링구 운영 사이트](https://ilingu.vercel.app/)에 전사·화자/증상 분류·상담 조언을 제공하는 FastAPI 서버입니다. 매뉴얼은 로컬에 인덱싱하고 질문 추천에는 전용 JSON을 사용합니다. 대화·음성·상담 상태는 요청 메모리에서 처리합니다. Vite + React 프런트엔드는 형제 폴더인 `emergency_frontend`에 있습니다. 파일·실시간 음성과 텍스트 기반 RAG API를 지원하며, 요청·응답 계약은 [API 명세서](docs/API.md)에 정리했습니다.
 
 발표용 시스템 구조·모델·개인정보 처리·검증 수치는 [전체 구현 문서](docs/IMPLEMENTATION_PRESENTATION.md)에 정리했습니다.
 
@@ -14,11 +14,11 @@ FastAPI 기반 음성 분석 및 매뉴얼 근거 후속 질문 추천 서버입
 | --- | --- |
 | 음성 → 텍스트 | 로컬 `faster-whisper` (파일 `small`, 실시간 모델 별도 설정 가능) |
 | 증상 추출 | KoELECTRA 체크포인트를 설정하면 파일과 실시간에 적용 |
-| 후속 질문 | 로컬 매뉴얼이 후보를 선택하고 로컬 LLM이 문구를 보완. 분석 완료 후 검증된 질문만 표시 |
+| 상담 조언 | 대화와 원본 KoELECTRA 추정으로 최대 2개 항목 확인. 조언마다 매뉴얼 JSON에서 예시 질문 0~2개 조회 |
 | 상담 요약 | 로컬 LLM이 발화에 근거한 한 문장 요약 생성 |
-| 매뉴얼 확인 경고 | 대화에서 확인이 필요한 원문 위험 조건과 출처 반환 |
+| 원문 위험 조건 | 조건 충족 시 백엔드 API에서 화자·상태와 별도로 반환 |
 | 상담 상태 | 확인됨·미확인·불확실, 대화 증거와 화자 보존 |
-| 화자 분류 | Wav2Vec2로 신고자와 상담원을 구분. 실시간 세션 시작 전에 상담원 음성을 선택적으로 등록 |
+| 화자 분류 | VAD·Wav2Vec2·전사 시간 구간 매칭으로 상담원·신고자·미확인을 표시. 실시간 세션에 등록한 상담원 음성 특징을 적용 |
 | 매뉴얼 질문 추천 | PyMuPDF 표 추출, 출처·적용 조건이 있는 질문 JSON, 대화에 근거한 규칙 선택 |
 | LLM | `RAG_LLM_PROVIDER=openai_compatible`, `RAG_LLM_MODEL=qwen3.5:4b`, `LLM_PRIVACY_MODE=local_only` |
 
@@ -26,7 +26,7 @@ Whisper 전사와 로컬 매뉴얼에서 정리한 상담 상태를 같은 기�
 
 증상 코드는 서버의 목록으로 제한합니다. 응답은 `Situation`으로 검증하고, 증상 라벨을 서버 사전으로 교정하며, 원문에 없는 증상 인용은 제거합니다. Gemini가 추출한 증상의 `score`는 항상 `null`입니다. 전송용 JSON Schema는 기본 구조·타입·필수 필드·enum을 사용하며 길이·개수·중복 등 세부 제한은 서버에서 검증합니다.
 
-KoELECTRA는 8개 증상 점수를 독립적으로 계산해 0.5 이상인 항목을 모두 반환합니다. RAG에서는 이 결과를 불확실한 검색 가설로 사용합니다. 환자 상태를 확인된 사실로 만드는 근거는 대화의 실제 응답입니다. `RAG_ENABLED=false`의 기존 Gemini 경로에도 개인정보 정책을 적용합니다. 모델 입출력 계약은 [models/README.md](models/README.md)를 참고하세요.
+화면용 KoELECTRA는 8개 증상 점수를 독립적으로 계산해 0.5 이상인 항목을 반환합니다. 상담 조언에는 별도로 구성된 원본 KoELECTRA(`SYMPTOM_ESTIMATOR_MODEL_PATH`)의 추정과 대화를 사용합니다. 환자 상태를 확인된 사실로 만드는 근거는 대화의 실제 응답입니다. `RAG_ENABLED=false`의 기존 Gemini 경로에도 개인정보 정책을 적용합니다. 모델 입출력 계약은 [models/README.md](models/README.md)를 참고하세요.
 
 KoELECTRA의 분류 대상은 **고열, 구토·오심, 두통, 복통, 어지러움, 열상, 전신쇠약, 호흡곤란**입니다. 화면은 `/api/v1/analysis/config`에서 이 목록을 받아 기능 안내와 체험 카드 사이에 표시합니다. 체험 예시는 고열·구토·두통이 포함된 가상 신고입니다.
 
@@ -36,7 +36,7 @@ KoELECTRA의 분류 대상은 **고열, 구토·오심, 두통, 복통, 어지�
 
 Google Cloud에 배포하려면 [Cloud Run 배포 안내](docs/CLOUD_RUN.md)를 참고하세요.
 
-PDF 인덱싱·환경변수·텍스트 대화 API·추출 JSON·검토 목록은 [RAG 설치 및 데이터 구조](docs/RAG.md)를 참고하세요. 음성 경로와 텍스트 입력 화면에서 같은 원문 질문 추천을 사용합니다.
+PDF 인덱싱·환경변수·텍스트 대화 API·추출 JSON·검토 목록은 [RAG 설치 및 데이터 구조](docs/RAG.md)를 참고하세요. 음성과 텍스트 API는 같은 매뉴얼 조언 경로를 사용합니다.
 
 Python 3.10 이상을 사용합니다. 프로젝트 가상환경의 Python을 사용하세요.
 
@@ -60,7 +60,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev,stt,symptom,speaker]"
 ```
 
-`.env`가 없을 때 `.env.example`을 복사하고 `GEMINI_API_KEY`를 설정합니다. IDE 인터프리터도 `.venv\Scripts\python.exe`로 지정합니다. KoELECTRA 사용 시 `models`에 체크포인트를 배치하고 `.env`에 `SYMPTOM_MODEL_PATH=models/정리모델_3개.pt`를 설정합니다.
+`.env`가 없을 때 `.env.example`을 복사하고 로컬 모델 경로를 설정합니다. 외부 Gemini 제공자를 별도로 사용하도록 설정할 때만 키가 필요합니다. IDE 인터프리터도 `.venv\Scripts\python.exe`로 지정합니다. KoELECTRA 사용 시 `models`에 체크포인트를 배치하고 `.env`에 `SYMPTOM_MODEL_PATH=models/정리모델_3개.pt`를 설정합니다.
 
 프런트엔드는 별도 터미널에서 실행합니다.
 
@@ -106,7 +106,7 @@ Whisper 최초 사용 시 가중치 다운로드가 필요할 수 있습니다. 
 
 실시간은 `start → ready → PCM binary → finish → finished` 순서입니다. 브라우저는 16 kHz, 모노, signed PCM16 little-endian을 권장 100ms(3,200바이트), 최대 1초(32,000바이트) 프레임으로 전송합니다. WAV/WebM 헤더와 base64는 전송하지 않습니다.
 
-실시간 로컬 Ollama 모드에서는 Whisper 전사를 즉시 반환하고, 화자 분류와 증상 분류는 별도 워커에서 수행합니다. 증상 분류가 밀리면 마지막 누적 전사를 처리합니다. 화자 분류는 음성 창을 전사와 함께 처리해 다음 창에서 복구된 발화에도 화자 구간을 연결합니다. 질문도 별도 워커에서 생성하며 생성 대기열에는 최신 누적 전사만 유지합니다. 검증된 질문은 녹음 중에도 `stage=analysis`에 포함됩니다. Ollama 실행 스크립트는 유휴 상태에서 모델을 최대 10분간 메모리에 유지합니다.
+실시간 로컬 Ollama 모드에서는 Whisper 전사를 즉시 반환하고, 화자 분류와 증상 분류는 별도 워커에서 수행합니다. 증상 분류가 밀리면 마지막 누적 전사를 처리합니다. 화자 분류는 음성 창을 전사와 함께 처리해 다음 창에서 복구된 발화에도 화자 구간을 연결합니다. 별도 분석 작업은 최신 누적 전사를 바탕으로 조언을 갱신해 `stage=analysis`로 보냅니다. Ollama 실행 스크립트는 유휴 상태에서 모델을 최대 10분간 메모리에 유지합니다.
 
 증상 분류와 로컬 LLM 대기 중에도 음성 수신과 전사는 계속됩니다. 대기 중인 분석 요청은 최신 누적 전사로 교체합니다. `audio(2)` 뒤에 `analysis(1)`이 올 수 있어 프런트엔드는 전사·증상·분석의 sequence를 따로 관리합니다.
 
@@ -114,7 +114,7 @@ Whisper는 새 음성을 기본 최대 6초씩 전사하고 이전 음성 6초�
 
 실시간 분할 회귀의 비교 방법과 한계는 [STT 품질 검증](docs/STT_QUALITY.md)에 기록했습니다. 세 통화 앞부분 120.745초에서 문자 오류율은 57.57% → 37.94%, STT 처리 합계는 98.5초 → 63.0초였습니다. 일부 통화의 오인식은 여전히 많으며 전체 통화 정확도나 화자·LLM까지 포함한 지연을 보장하는 결과가 아닙니다. `tools/benchmark_stt_streaming.py`로 재현할 수 있습니다. 과거 `docs/stt_benchmark.json`은 제거한 용어 힌트가 포함된 역사적 기록이며 현재 품질 근거로 쓰지 않습니다. 힌트 복사 문제의 별도 검증은 `docs/stt_prompt_bias_regression.json`입니다.
 
-로컬 LLM이 연결되지 않거나 응답 제한을 넘으면 전사, 로컬 증상 분류, 매뉴얼 확인 경고를 계속 제공합니다. `finish`를 받으면 진행 중인 질문 요청을 취소하고, 잔여 음성과 필요한 재인식까지 반영한 전사로 요약을 한 번 요청합니다. 최종 전사와 동일한 내용에서 검증된 질문 결과가 있으면 요약과 함께 반환합니다.
+로컬 LLM이 연결되지 않거나 응답 제한을 넘으면 전사, 로컬 증상 분류, 매뉴얼 확인 경고를 계속 제공합니다. `finish`를 받으면 진행 중인 조언 요청을 취소하고, 잔여 음성과 재인식을 반영한 전사로 요약을 한 번 요청합니다. 프런트엔드는 마지막 조언을 유지합니다.
 
 React 앱의 실제 클라이언트는 `emergency_frontend/src/audio/realtime.js`입니다. [examples/realtime-client.js](examples/realtime-client.js)는 UI와 저장 기능이 없는 참고용 독립 브라우저 클라이언트입니다. 마이크는 localhost 또는 HTTPS에서 사용할 수 있습니다.
 
@@ -135,6 +135,8 @@ REST와 WebSocket의 서버 처리 오류 `message`는 일반 안내 문구로 �
 ## 모델 연결과 데이터
 
 `app/models/koelectra.py`에서 체크포인트를 불러와 증상을 분류합니다. `Speaker Diarization.pth`를 `models`에 배치하고 `SPEAKER_MODEL_PATH="models/Speaker Diarization.pth"`와 `SPEAKER_CLASS_ROLES=["operator","caller"]`를 설정하면 Wav2Vec2로 화자를 분류합니다. 사용자 정의 화자 모델은 `DIARIZER_FACTORY`로 연결합니다. `TRANSCRIBER_FACTORY`로 별도 STT를 연결할 수 있습니다.
+
+[Mission 2 학습·검증 결과와 서비스 적용](docs/IMPLEMENTATION_PRESENTATION.md#mission-2--화자-역할-분류)을 참고하세요. 91.66%는 사전 분리 발화 검증 정확도이며 운영 통합 성능은 별도 평가가 필요합니다.
 
 화자 구간이 여러 개 겹치면 전사와 겹친 시간이 가장 긴 화자를 사용합니다. 신뢰할 수 있는 구간이 없으면 `unknown`을 반환합니다. 상담원 샘플 등록은 요청한 WebSocket 세션의 화자 분류에만 사용합니다. [실시간 API 명세](docs/API.md#실시간-음성-분석--websocket-apiv1analysisrealtime)에 PCM 전송 순서가 있습니다.
 

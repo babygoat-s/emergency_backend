@@ -46,7 +46,7 @@ SYMPTOM_WORDS = {
     "headache": r"두통|머리(?:가|도|는)?\s*(?:안\s*)?(?:아|통증)",
     "abdominal_pain": r"복통|배(?:가|도|는)?\s*(?:안\s*)?(?:아|통증)|복부\s*통증",
     "dizziness": r"어지러|어지럽",
-    "laceration": r"열상|찢어|베인",
+    "laceration": r"열상|찢어|베인|베였",
     "general_weakness": r"전신\s*쇠약|(?:기운|힘)이?\s*(?:없|빠)",
     "breathing_difficulty": (
         r"호흡\s*곤란|숨(?:이|은)?\s*(?:너무\s*|안\s*)?(?:차|찬)"

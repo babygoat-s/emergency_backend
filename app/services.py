@@ -335,29 +335,33 @@ class AnalysisService:
             logger.warning("Question symptom estimation unavailable (%s)", exc.code)
             return []
 
-    async def text_question_symptoms(self, turns):
-        if self.symptom_estimator is None or self.settings.rag_llm_provider == "disabled":
-            return [], []
-        text = reported_text(turns)
-        if not text:
-            return [], []
-        try:
-            async with self.slot(self._classifier_slots):
-                symptoms = await run_in_threadpool(self.classifier.predict, text)
-        except ServiceError as exc:
-            logger.warning("Question symptom classification unavailable (%s)", exc.code)
-            return [], []
-        if symptoms is None:
-            return [], []
-        return symptoms, await self.estimate_question_symptoms(turns)
-
-    async def prepare_rag(self, result, *, semantic=True, estimates=()):
+    async def prepare_rag(self, result, *, semantic=True, estimates=(), include_questions=True):
         turns = self.conversation(result)
         if not turns:
             return result
         result.rag = await run_in_threadpool(
-            self.rag.recommend, turns, result.symptoms, semantic=semantic, estimates=estimates
+            self.rag.recommend,
+            turns,
+            semantic=semantic,
+            estimates=estimates,
+            include_questions=include_questions,
         )
+        return result
+
+    async def prepare_advice_preview(self, result):
+        if self.settings.rag_llm_provider == "disabled":
+            return result
+        if result.rag is None:
+            await self.prepare_rag(result, semantic=False)
+        if result.rag is None:
+            return result
+        advice = await run_in_threadpool(
+            self.rag.preview_advice,
+            self.conversation(result),
+            result.rag,
+        )
+        if advice:
+            result.rag = result.rag.model_copy(update={"advice": advice})
         return result
 
     async def complete(
@@ -380,29 +384,24 @@ class AnalysisService:
             result = result.model_copy(deep=True)
             turns = self.conversation(result)
             if result.rag is None:
-                await self.prepare_rag(result, semantic=semantic)
+                await self.prepare_rag(
+                    result, semantic=semantic, include_questions=mode != "summary"
+                )
             estimates = []
-            if (
-                mode != "summary"
-                and result.symptom_provider
-                and result.rag
-                and not result.rag.requires_immediate_operator_review
-                and result.rag.status != "index_unavailable"
-            ):
+            if mode != "summary" and result.rag and result.rag.advice_status == "pending":
                 estimates = await self.estimate_question_symptoms(
                     turns, window_cache=estimate_window_cache
                 )
-                if estimates:
-                    await self.prepare_rag(result, semantic=semantic, estimates=estimates)
             if result.rag is not None:
                 if semantic or self.settings.rag_llm_provider != "disabled":
                     options = {"mode": mode} if mode != "combined" else {}
+                    options["include_advice"] = True
                     if estimates:
                         options["estimates"] = estimates
-                    result.rag = await self.rag.refine(
-                        turns, result.rag, result.symptoms, **options
-                    )
-                result.manual_grounded = bool(result.rag.questions)
+                    result.rag = await self.rag.refine(turns, result.rag, **options)
+                result.manual_grounded = bool(result.rag.questions) or any(
+                    item.examples for item in result.rag.advice
+                )
                 result.local_questions = [
                     Question(question=q.question, purpose=q.reason) for q in result.rag.questions
                 ]

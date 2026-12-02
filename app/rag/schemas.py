@@ -81,6 +81,12 @@ class Recommendation(RagModel):
     selection_origin: Literal["developer_rule", "llm_ranking", "llm_rewrite"] = "developer_rule"
 
 
+class Advice(RagModel):
+    field: str
+    text: str
+    examples: list[str] = Field(default_factory=list, max_length=2)
+
+
 class Reference(RagModel):
     text: str
     source: Source
@@ -90,6 +96,8 @@ class RagResult(RagModel):
     status: Literal["ready", "insufficient_evidence", "index_unavailable"]
     state: ConsultationState
     questions: list[Recommendation] = Field(default_factory=list, max_length=3)
+    advice: list[Advice] = Field(default_factory=list, max_length=2)
+    advice_status: Literal["pending", "completed", "unavailable", "disabled"] = "pending"
     safety_alerts: list[Reference] = Field(default_factory=list)
     # The existing client reads .length on this field.
     classification_references: list[Reference] = Field(default_factory=list)

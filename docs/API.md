@@ -317,4 +317,4 @@ JSON text 메시지:
 `gemini_configured`는 키 입력 여부를 나타내는 boolean이며, 실제 모델 실행이나 외부 API 호출 성공 여부를 나타내지는 않습니다.
 
 
-후속 질문은 추천 JSON과 대화 상태 규칙에서 고릅니다. 로컬 LLM은 규칙으로 해석하기 어려운 답변의 원문 인용을 찾고, 별도 요청에서 `rag.summary`를 작성합니다. 실시간에서는 질문이 요약보다 먼저 도착합니다. LLM을 끄거나 요약에 실패해도 근거가 확인된 질문을 반환합니다. 매뉴얼의 즉시 확인 조건과 원문 출처는 `rag.requires_immediate_operator_review`와 `rag.safety_alerts`로 반환합니다. 기존 클라이언트 호환을 위해 `rag.classification_references`는 빈 배열을 반환합니다.
+상담 조언은 최근 대화와 원본 KoELECTRA 추정을 함께 보고 확인할 항목을 최대 두 개 선택합니다. 대화에서 직접 확인된 증상은 세부 상태를, 아직 신고에 나오지 않은 추정 증상은 유무를 확인합니다. 실시간 녹음 종료 시 마지막 조언과 예시를 유지하고 요약만 실행합니다. `rag.advice`의 각 항목에는 `field`, `text`와 `examples`가 있습니다. 예시는 검증된 매뉴얼 질문 검색 결과이며 조언당 최대 두 개입니다. 일치하는 예시가 없으면 빈 배열입니다. `rag.advice_status`는 조언 처리 상태를, `rag.summary`는 별도 요약을 담습니다. 기존 `questions` 필드는 API 호환용입니다. 즉시 확인이 필요한 경우 `rag.requires_immediate_operator_review`와 `rag.safety_alerts`가 제공됩니다.

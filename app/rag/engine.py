@@ -2,6 +2,7 @@ from threading import Lock
 
 from starlette.concurrency import run_in_threadpool
 
+from app.rag.advice import advice_options, advice_with_examples
 from app.rag.catalog import QuestionCatalog, build_catalog
 from app.rag.dialogue import facet_for
 from app.rag.question_bank import (
@@ -90,7 +91,15 @@ class RagEngine:
         self.store()
 
     def recommend(
-        self, turns, symptoms=(), previous=None, *, semantic=True, state=None, estimates=()
+        self,
+        turns,
+        symptoms=(),
+        previous=None,
+        *,
+        semantic=True,
+        state=None,
+        estimates=(),
+        include_questions=True,
     ):
         try:
             store = self.store()
@@ -103,9 +112,6 @@ class RagEngine:
                     "매뉴얼 인덱스를 사용할 수 없습니다. PDF 인덱싱을 완료하고 서버를 재시작하세요."
                 ),
             )
-        catalog = getattr(store, "catalog", None)
-        if catalog is None:
-            catalog = QuestionCatalog(build_catalog(store.questions, store.bindings, []))
         if state is None:
             state = update_state(
                 turns, store.questions, previous, matcher=getattr(store, "question_matcher", None)
@@ -119,40 +125,7 @@ class RagEngine:
         if urgent:
             protocols.add("P08")
         state.protocol_ids = sorted(protocols)
-        candidates = []
-        for protocol in ["INTRO", *state.protocol_ids]:
-            for entry in catalog.by_protocol.get(protocol, []):
-                field = entry.field
-                state.fields.setdefault(field, Observation())
-                if (
-                    entry.review_reasons
-                    or (urgent and field not in {"location", "callback"})
-                    or not relevant_question(entry, state)
-                    or not conditions_met({"conditions": entry.conditions}, state)
-                    or field_answered(field, entry.source_excerpt, state)
-                ):
-                    continue
-                fact = state.fields[field]
-                facet = (field, facet_for(field, entry.source_excerpt))
-                if facet in state._asked_facets and fact.status != "uncertain":
-                    continue
-                candidates.append(entry)
-
-        def rank(entry):
-            protocol = entry.source.protocol_id
-            if entry.priority == 1:
-                group = 0
-            elif entry.field in {"location", "callback"}:
-                group = 1
-            elif protocol != "INTRO" and entry.priority < 4:
-                group = 2
-            elif protocol == "INTRO":
-                group = 3
-            else:
-                group = 4
-            return group, entry.priority
-
-        candidates.sort(key=rank)
+        candidates = self.question_candidates(store, state, urgent) if include_questions else []
         selected = []
         used_fields = set()
         for entry in candidates:
@@ -186,7 +159,7 @@ class RagEngine:
             )
             if len(selected) == (1 if urgent else 3):
                 break
-        if not urgent:
+        if include_questions and not urgent:
             confirmed_codes = {s.code for s in symptoms}
             screening = estimated_questions(store, turns, estimates, confirmed_codes)
             # Keep the existing model hypotheses as optional confirmation, below required items.
@@ -250,12 +223,57 @@ class RagEngine:
                 "index_release": store.manifest["release"],
             },
             review_count=store.manifest["review_items"],
+            advice_status="disabled" if disabled else "pending",
             llm_status="disabled" if disabled else "not_requested",
             summary_provider="disabled" if disabled else "pending",
         )
 
-    async def refine(self, turns, result, symptoms=(), *, mode="combined", estimates=()):
+    @staticmethod
+    def question_candidates(store, state, urgent):
+        catalog = getattr(store, "catalog", None)
+        if catalog is None:
+            catalog = QuestionCatalog(build_catalog(store.questions, store.bindings, []))
+        candidates = []
+        for protocol in ["INTRO", *state.protocol_ids]:
+            for entry in catalog.by_protocol.get(protocol, []):
+                field = entry.field
+                state.fields.setdefault(field, Observation())
+                if (
+                    entry.review_reasons
+                    or (urgent and field not in {"location", "callback"})
+                    or not relevant_question(entry, state)
+                    or not conditions_met({"conditions": entry.conditions}, state)
+                    or field_answered(field, entry.source_excerpt, state)
+                ):
+                    continue
+                fact = state.fields[field]
+                facet = (field, facet_for(field, entry.source_excerpt))
+                if facet in state._asked_facets and fact.status != "uncertain":
+                    continue
+                candidates.append(entry)
+
+        def rank(entry):
+            protocol = entry.source.protocol_id
+            if entry.priority == 1:
+                group = 0
+            elif entry.field in {"location", "callback"}:
+                group = 1
+            elif protocol != "INTRO" and entry.priority < 4:
+                group = 2
+            elif protocol == "INTRO":
+                group = 3
+            else:
+                group = 4
+            return group, entry.priority
+
+        candidates.sort(key=rank)
+        return candidates
+
+    async def refine(
+        self, turns, result, symptoms=(), *, mode="combined", estimates=(), include_advice=False
+    ):
         if self.settings.rag_llm_provider == "disabled":
+            result.advice_status = "disabled"
             return result
         if self._llm is None:
             from app.rag.llm import RagLLM
@@ -267,12 +285,59 @@ class RagEngine:
                 state = await self._llm.extract_answers(result.state, turns)
                 if state is not result.state:
                     result = await run_in_threadpool(
-                        self.recommend, turns, symptoms, state=state, estimates=estimates
+                        self.recommend,
+                        turns,
+                        symptoms,
+                        state=state,
+                        estimates=() if include_advice else estimates,
                     )
+        if mode != "summary" and include_advice:
+            await self.advise(turns, result, estimates)
         if mode != "questions":
             summary = await self._llm.summarize(turns, result)
             result = result.model_copy(update=summary)
         return result
+
+    def plan_advice(self, turns, result, estimates=()):
+        candidates = []
+        if result.status != "index_unavailable":
+            candidates = self.question_candidates(
+                self.store(),
+                result.state,
+                result.requires_immediate_operator_review,
+            )
+        options, preferred = advice_options(turns, result, candidates, estimates)
+        return options, preferred, candidates
+
+    def preview_advice(self, turns, result):
+        options, preferred, candidates = self.plan_advice(turns, result)
+        return advice_with_examples(options, preferred, candidates)
+
+    async def advise(self, turns, result, estimates):
+        if result.advice_status != "pending":
+            return
+        options, preferred, candidates = await run_in_threadpool(
+            self.plan_advice,
+            turns,
+            result,
+            estimates,
+        )
+        if not options:
+            result.advice_status = "completed"
+            return
+        checks = await self._llm.generate_advice(turns, result.state, estimates, options)
+        if checks is None and not preferred:
+            result.advice_status = "unavailable"
+            return
+        preferred_set = set(preferred)
+        selected = checks or []
+        prioritized = [
+            *(index for index in selected if index in preferred_set),
+            *preferred,
+            *(index for index in selected if index not in preferred_set),
+        ]
+        result.advice = advice_with_examples(options, prioritized, candidates)
+        result.advice_status = "completed"
 
     async def close(self):
         if self._llm is not None:

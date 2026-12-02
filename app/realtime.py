@@ -11,7 +11,6 @@ from app.audio import BYTES_PER_SECOND, AudioInput
 from app.errors import ServiceError
 from app.models.wav2vec2_speakers import MAX_OPERATOR_SAMPLE_SECONDS, MIN_OPERATOR_SPEECH_SECONDS
 from app.providers.whisper import WhisperTranscriber
-from app.rag.question_bank import estimate_question_is_open
 from app.recognition_quality import (
     REVIEW_FAILED,
     REVIEW_WARNING,
@@ -49,8 +48,10 @@ class RealtimeSession:
             and self.settings.rag_llm_provider == "openai_compatible"
             and self.settings.rag_llm_compact_request
         )
-        self.estimate_questions = self.split_analysis and self.service.symptom_estimator is not None
+        self.estimate_advice = self.split_analysis and self.service.symptom_estimator is not None
         self.estimate_window_cache = {}
+        self.live_advice = None
+        self.live_advice_sequence = 0
         self.window_bytes = int(self.settings.realtime_window_seconds * BYTES_PER_SECOND) // 2 * 2
         # Total PCM is already capped by max_audio_seconds in receive_audio.
         # Keep that bounded recording in memory instead of closing the socket
@@ -334,7 +335,8 @@ class RealtimeSession:
             result = result.model_copy(
                 update={
                     "rag": rag,
-                    "manual_grounded": bool(rag.questions),
+                    "manual_grounded": bool(rag.questions)
+                    or any(item.examples for item in rag.advice),
                     "local_questions": [
                         Question(question=q.question, purpose=q.reason) for q in rag.questions
                     ],
@@ -587,20 +589,26 @@ class RealtimeSession:
                     await self.analysis_queue.put(None)
                 return
             sequence, window, result = item
+            error = None
             try:
                 result = await self.service.classify(
                     result, prepare_rag=not self.split_analysis, window_cache=window_cache
                 )
             except ServiceError as exc:
-                await self.send_update("symptoms", sequence, window, result, exc.body()["error"])
-            else:
-                if result.symptom_provider:
-                    if self.split_analysis:
-                        self.latest_symptoms = (self.transcript_key(result), result)
-                    await self.send_update("symptoms", sequence, window, result)
+                error = exc.body()["error"]
+            if result.symptom_provider and self.split_analysis:
+                self.latest_symptoms = (self.transcript_key(result), result)
+            if (
+                not self.split_analysis
+                and self.settings.rag_enabled
+                and not self.recording_stopped.is_set()
+            ):
+                result = await self.service.prepare_advice_preview(result.model_copy())
+                if result.rag and result.rag.advice:
+                    self.remember_advice(result, sequence)
+            if result.symptom_provider or error or (result.rag and result.rag.advice):
+                await self.send_update("symptoms", sequence, window, result, error)
             if not self.split_analysis:
-                self.enqueue_latest(self.analysis_queue, (sequence, window, result))
-            elif self.estimate_questions and not self.recording_stopped.is_set():
                 self.enqueue_latest(self.analysis_queue, (sequence, window, result))
 
     def attach_latest_symptoms(self, result):
@@ -671,20 +679,56 @@ class RealtimeSession:
         while (item := await self.rules_queue.get()) is not None:
             sequence, window, snapshot = item
             result = snapshot.model_copy()
-            self.attach_latest_symptoms(result)
             await self.service.prepare_rag(result, semantic=False)
             if result.rag is None or self.recording_stopped.is_set():
+                continue
+            if sequence > self.live_advice_sequence:
+                result = await self.service.prepare_advice_preview(result)
+                if result.rag.advice and sequence > self.live_advice_sequence:
+                    self.remember_advice(result, sequence)
+                else:
+                    result.rag.advice = []
+            if self.recording_stopped.is_set():
                 continue
             recommendation = (
                 result.transcript.revision,
                 result.rag.requires_immediate_operator_review,
                 tuple((q.source.question_id, q.reason) for q in result.rag.questions),
+                tuple(item.field for item in result.rag.advice),
             )
             if recommendation != last_recommendation:
                 last_recommendation = recommendation
                 await self.send_update("audio", sequence, window, result)
-            if not self.estimate_questions:
-                self.enqueue_latest(self.analysis_queue, (sequence, window, result))
+            self.enqueue_latest(self.analysis_queue, (sequence, window, result))
+
+    def remember_advice(self, result, sequence):
+        rag = result.rag
+        if rag is None or sequence < self.live_advice_sequence:
+            return
+        if rag.advice_status == "completed" or rag.advice:
+            self.live_advice = rag.model_copy(update={"advice_status": "completed"})
+            self.live_advice_sequence = sequence
+        elif rag.advice_status == "unavailable" and self.live_advice is None:
+            self.live_advice = rag
+            self.live_advice_sequence = sequence
+
+    async def summary_snapshot(self, result):
+        if result.rag is None:
+            await self.service.prepare_rag(result, semantic=False, include_questions=False)
+        if result.rag is None:
+            return result
+        previous = self.live_advice
+        updates = (
+            {
+                "advice": previous.advice,
+                "advice_status": previous.advice_status,
+                "questions": previous.questions,
+                "questions_status": previous.questions_status,
+            }
+            if previous is not None
+            else ({"advice_status": "completed"} if result.rag.advice_status == "pending" else {})
+        )
+        return result.model_copy(update={"rag": result.rag.model_copy(update=updates)})
 
     async def run_split_analysis(self, snapshot, mode):
         result = snapshot.model_copy()
@@ -695,11 +739,13 @@ class RealtimeSession:
             result.speakers = self.cumulative.speakers
         self.attach_latest_symptoms(result)
         try:
-            if result.rag is None:
+            if mode == "summary":
+                result = await self.summary_snapshot(result)
+            elif result.rag is None:
                 await self.service.prepare_rag(result, semantic=False)
             options = (
                 {"estimate_window_cache": self.estimate_window_cache}
-                if mode == "questions" and self.estimate_questions
+                if mode == "questions" and self.estimate_advice
                 else {}
             )
             return await asyncio.wait_for(
@@ -725,6 +771,8 @@ class RealtimeSession:
             result.rag.llm_error_code = error["code"]
             if mode == "summary":
                 result.rag.summary_provider = "unavailable"
+            elif result.rag.advice_status == "pending":
+                result.rag.advice_status = "unavailable"
         return result, error
 
     async def process_live_questions(self):
@@ -733,33 +781,13 @@ class RealtimeSession:
             if self.recording_stopped.is_set():
                 return
             result, error = await self.run_split_analysis(snapshot, "questions")
-            if self.cumulative and result.transcript.revision < self.cumulative.transcript.revision:
+            if sequence < self.live_advice_sequence or (
+                self.cumulative and result.transcript.revision < self.cumulative.transcript.revision
+            ):
                 continue
-            if result.rag:
-                if self.estimate_questions:
-                    current = self.cumulative or result
-                    classified = self.latest_symptoms[1] if self.latest_symptoms else result
-                    confirmed_codes = {s.code for s in classified.symptoms}
-                    turns = self.service.conversation(current)
-                    self.update_questions(
-                        result,
-                        [
-                            q
-                            for q in result.rag.questions
-                            if estimate_question_is_open(q.field, turns, confirmed_codes)
-                        ],
-                    )
             self.attach_latest_symptoms(result)
+            self.remember_advice(result, sequence)
             await self.send_update("analysis", sequence, window, result, error)
-
-    @staticmethod
-    def update_questions(result, questions):
-        result.rag.questions = questions
-        result.local_questions = [
-            Question(question=q.question, purpose=q.reason) for q in questions
-        ]
-        if result.analysis:
-            result.analysis.recommended_questions = result.local_questions
 
     async def process_split_analyses(self):
         questions_task = asyncio.create_task(self.process_live_questions())
@@ -773,9 +801,7 @@ class RealtimeSession:
         if not self.cumulative or not self.service.conversation(self.cumulative):
             return
         window = {"start": 0, "end": self.total_bytes / BYTES_PER_SECOND}
-        result, question_error = await self.run_split_analysis(self.cumulative, "questions")
-        await self.send_update("analysis", self.windows_processed, window, result, question_error)
-        result, error = await self.run_split_analysis(result, "summary")
+        result, error = await self.run_split_analysis(self.cumulative, "summary")
         await self.symptoms_finished.wait()
         self.attach_latest_symptoms(result)
         await self.send_update("analysis", self.windows_processed, window, result, error)
@@ -808,6 +834,11 @@ class RealtimeSession:
                 item = latest
                 retrying = False
 
+            if self.settings.rag_enabled and not finishing and self.recording_stopped.is_set():
+                while (latest := await self.analysis_queue.get()) is not None:
+                    item = latest
+                finishing = input_ended = True
+
             sequence, window, snapshot = item
             interval = (
                 0
@@ -819,7 +850,9 @@ class RealtimeSession:
             error = None
             try:
                 if self.settings.rag_enabled:
-                    mode = "combined" if finishing else "questions"
+                    mode = "summary" if finishing else "questions"
+                    if finishing:
+                        snapshot = await self.summary_snapshot(snapshot)
                     completion = self.service.complete(snapshot, semantic=False, mode=mode)
                 else:
                     completion = self.service.complete(snapshot)
@@ -847,6 +880,8 @@ class RealtimeSession:
                 }
             if result.rag and result.rag.retry_after_seconds > 0 and not retrying:
                 retry_at = loop.time() + min(result.rag.retry_after_seconds, 10)
+            if not finishing:
+                self.remember_advice(result, sequence)
             await self.send_update("analysis", sequence, window, result, error)
             if finishing:
                 if result.rag and retry_at and not retrying:

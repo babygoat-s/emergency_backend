@@ -2,11 +2,12 @@ import asyncio
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.config import Settings
+from app.rag.advice import advice_with_examples
 from app.rag.engine import RagEngine, conditions_met
 from app.rag.extract import question_parts
 from app.rag.llm import RagLLM
@@ -116,36 +117,33 @@ def test_estimates_are_grounded_questions_without_creating_new_facts(engine):
     assert question.field not in {q.field for q in denied.questions}
 
 
-@pytest.mark.parametrize("confirmed_after_stop", [False, True])
-def test_realtime_estimates_only_feed_grounded_questions(backend, engine, confirmed_after_stop):
-    add_headache_protocol(engine)
+def test_realtime_advice_uses_only_original_estimates_and_survives_summary(backend, engine):
     for settings in (backend.service.settings, engine.settings):
         settings.rag_enabled = True
         settings.rag_llm_provider = "openai_compatible"
         settings.rag_llm_compact_request = True
     backend.service.rag = engine
-    primary = Symptom(code="nausea_vomiting", label="구토·오심", score=0.9)
-    estimate = Symptom(code="headache", label="두통", score=0.8)
-    seen = []
+    display_symptom = Symptom(code="headache", label="두통", score=0.9)
+    estimate = Symptom(code="dizziness", label="어지러움", score=0.8)
+    backend.service.classifier = SimpleNamespace(
+        name="test-primary", predict=lambda text: [display_symptom]
+    )
+    backend.service.symptom_estimator = SimpleNamespace(
+        predict=lambda text, **kwargs: [display_symptom, estimate]
+    )
 
-    def classify(text):
-        if confirmed_after_stop and text.count("쓰러지셨어요") > 1:
-            return [primary, estimate]
-        return [primary]
+    async def choose(turns, state, estimates, options):
+        assert "쓰러지셨어요" in turns[0].text
+        assert [item.code for item in estimates] == ["headache", "dizziness"]
+        assert "symptom_detail:headache" not in options
+        return [
+            list(options).index(field)
+            for field in ("symptom_presence:headache", "symptom_presence:dizziness")
+        ]
 
-    def estimate_symptoms(text, **kwargs):
-        seen.append(text)
-        return [primary, estimate]
-
-    backend.service.classifier = SimpleNamespace(name="test-primary", predict=classify)
-    backend.service.symptom_estimator = SimpleNamespace(predict=estimate_symptoms)
-
-    # Leave two core slots plus room for one optional symptom confirmation.
-    engine._store.questions[:] = [
-        q for q in engine._store.questions if q.id in {"consciousness", "breathing"}
-    ]
     engine._llm = SimpleNamespace(
         extract_answers=AsyncMock(side_effect=lambda state, turns: state),
+        generate_advice=AsyncMock(side_effect=choose),
         summarize=AsyncMock(
             return_value={
                 "llm_status": "completed",
@@ -160,30 +158,51 @@ def test_realtime_estimates_only_feed_grounded_questions(backend, engine, confir
         socket.send_json({"type": "start"})
         assert socket.receive_json()["type"] == "ready"
         socket.send_bytes(frame)
-        saw_symptoms = False
-        while True:
-            event = socket.receive_json()
+        while (event := socket.receive_json())["stage"] != "analysis":
             assert event["type"] == "update", event
-            if event["stage"] == "symptoms":
-                assert [s["code"] for s in event["data"]["symptoms"]] == [primary.code]
-                saw_symptoms = True
-            if event["stage"] == "analysis":
-                live = event["data"]
-                break
-        assert saw_symptoms
-        assert [s["code"] for s in live["symptoms"]] == [primary.code]
-        assert "symptom_presence:headache" in {q["field"] for q in live["rag"]["questions"]}
+        rag = event["data"]["rag"]
+        assert rag["advice_status"] == "completed"
+        assert rag["advice"] == [
+            {
+                "field": "symptom_presence:headache",
+                "text": "환자에게 두통이 동반되는지 확인하세요.",
+                "examples": [],
+            },
+            {
+                "field": "symptom_presence:dizziness",
+                "text": "환자에게 어지럼이 동반되는지 확인하세요.",
+                "examples": [],
+            },
+        ]
         socket.send_bytes(frame[: len(frame) // 2])
         socket.send_json({"type": "finish"})
         final = None
         while (event := socket.receive_json())["type"] != "finished":
-            assert event["type"] == "update", event
             if event["stage"] == "analysis":
                 final = event["data"]
     assert final["rag"]["summary"]
-    if confirmed_after_stop:
-        assert "symptom_presence:headache" not in {q["field"] for q in final["rag"]["questions"]}
-    assert seen
+    assert [symptom["code"] for symptom in final["symptoms"]] == ["headache"]
+    assert final["rag"]["advice"] == rag["advice"]
+    assert final["rag"]["advice_status"] == "completed"
+    assert final["transcript"]["text"].count("쓰러지셨어요") == 2
+    assert engine._llm.generate_advice.await_count == 1
+
+
+def test_advice_examples_are_bounded_distinct_and_keep_empty_matches():
+    options = {"location": "위치 확인", "symptom_onset": "시작 시점 확인", "age": "나이 확인"}
+    candidates = [
+        SimpleNamespace(field="location", question=question)
+        for question in (
+            "정확한 위치가 어디인가요?",
+            "정확한 위치가 어디인가요",
+            "주소가 어떻게 되나요?",
+            "몇 층인가요?",
+        )
+    ]
+    result = advice_with_examples(options, [0, 0, 8, 1, 2], candidates)
+    assert [item.field for item in result] == ["location", "symptom_onset"]
+    assert result[0].examples == ["정확한 위치가 어디인가요?", "주소가 어떻게 되나요?"]
+    assert result[1].examples == []
 
 
 def test_confirmed_fields_are_not_repeated_and_negation_is_clause_scoped(engine):
@@ -429,6 +448,9 @@ def test_text_api_keeps_rule_questions_when_summary_is_ungrounded(backend, engin
     backend.service.rag = engine
 
     async def respond(key, system, payload, schema, **kwargs):
+        if "checks" in schema["properties"]:
+            assert payload["rows"] == [["unknown", "39도인가요? 환자가 가슴이 아파요."]]
+            return '{"checks":[2]}'
         assert payload == {"rows": [["0", "환자가 가슴이 아파요."]]}
         assert set(schema["properties"]) == {"summary", "summary_turn"}
         return json.dumps(
@@ -446,6 +468,7 @@ def test_text_api_keeps_rule_questions_when_summary_is_ungrounded(backend, engin
     assert response.status_code == 200
     result = response.json()
     assert result["questions"] and result["questions_status"] == "completed"
+    assert result["advice"][0]["field"] == "location"
     assert all(item["selection_origin"] == "developer_rule" for item in result["questions"])
     if supported:
         assert result["llm_status"] == "completed"
@@ -508,9 +531,7 @@ def test_realtime_audio_event_serves_rule_questions_before_summary(backend, engi
             pass
 
 
-def test_realtime_runs_questions_and_symptoms_independently_and_summarizes_final_tail(
-    backend, engine
-):
+def test_realtime_cancels_inflight_advice_and_summarizes_final_tail(backend, engine):
     for settings in (backend.service.settings, engine.settings):
         settings.rag_enabled = True
         settings.rag_llm_provider = "openai_compatible"
@@ -549,9 +570,6 @@ def test_realtime_runs_questions_and_symptoms_independently_and_summarizes_final
                 await asyncio.Future()
             finally:
                 question_cancelled.set()
-        if len(turns) == 4:
-            state = state.model_copy(deep=True)
-            state.fields["callback"] = Observation(status="confirmed", value="010-0000-0000")
         return state
 
     async def summarize(turns, result):
@@ -561,6 +579,7 @@ def test_realtime_runs_questions_and_symptoms_independently_and_summarizes_final
 
     engine._llm = SimpleNamespace(
         extract_answers=extract_answers,
+        generate_advice=AsyncMock(return_value=[0]),
         summarize=summarize,
         close=AsyncMock(),
     )
@@ -573,6 +592,7 @@ def test_realtime_runs_questions_and_symptoms_independently_and_summarizes_final
             assert socket.receive_json()["stage"] == "audio"
             assert classifier_started.wait(2)
             assert speaker_started.wait(2)
+            release_classifier.set()
             while (questions := socket.receive_json())["stage"] != "analysis":
                 assert questions["type"] == "update"
             assert questions["data"]["rag"]["summary"] is None
@@ -582,8 +602,8 @@ def test_realtime_runs_questions_and_symptoms_independently_and_summarizes_final
             assert (second["stage"], second["sequence"]) == ("audio", 2)
             assert second_question_started.wait(2)
             socket.send_bytes(frame)
-            third = socket.receive_json()
-            assert (third["stage"], third["sequence"]) == ("audio", 3)
+            while (third := socket.receive_json())["stage"] != "audio" or third["sequence"] != 3:
+                assert third["type"] == "update"
             release_classifier.set()
             while True:
                 live = socket.receive_json()
@@ -605,19 +625,18 @@ def test_realtime_runs_questions_and_symptoms_independently_and_summarizes_final
     ]
     assert [event["sequence"] for event in summaries] == [4]
     final = summaries[0]["data"]
-    assert final["rag"]["questions"] == next(
-        event["data"]["rag"]["questions"]
-        for event in updates
-        if event["stage"] == "analysis" and event["data"]["rag"]["summary"] is None
+    assert final["rag"]["questions"] == questions["data"]["rag"]["questions"]
+    assert final["rag"]["advice"] == questions["data"]["rag"]["advice"]
+    assert not any(
+        event["stage"] == "analysis" and not event["data"]["rag"]["summary"] for event in updates
     )
-    assert final["rag"]["state"]["fields"]["callback"]["status"] == "confirmed"
     assert final["symptoms"] == live["data"]["symptoms"]
     assert final["speakers"]["segments"][-1]["end"] == 1.75
     assert all(segment["speaker"] == "caller" for segment in final["transcript"]["segments"])
     assert question_cancelled.is_set()
     assert classifier_counts == [1, 2, 3, 4]
     assert speaker_durations == [0.5, 0.5, 0.5, 0.25]
-    assert question_counts == [1, 2, 4]
+    assert question_counts == [1, 2]
     assert summary_counts == [4]
 
 
@@ -646,28 +665,50 @@ def test_local_context_extracts_only_a_literal_linked_answer(engine):
     assert engine._llm._local_request.await_count == 1
 
 
-def test_text_api_summary_and_rule_questions_have_independent_output(backend, engine):
+def test_reported_symptom_outranks_intake_even_without_model_labels(backend, engine):
     engine.settings.rag_llm_provider = "openai_compatible"
     engine._llm = RagLLM(engine.settings)
-    engine._llm._local_request = AsyncMock(
-        return_value=json.dumps(
-            {
-                "summary": "환자가 두통을 호소합니다.",
-                "summary_turn": "0",
-            }
-        )
-    )
+
+    async def respond(key, system, payload, schema, **kwargs):
+        if "checks" in schema["properties"]:
+            assert "classified_symptoms" not in payload
+            assert payload["estimated_symptoms"] == []
+            basic = [
+                index
+                for index, (_, text) in payload["options"].items()
+                if text
+                in (
+                    "환자의 정확한 위치를 확인하세요.",
+                    "신고자에게 다시 연락할 수 있는 전화번호를 확인하세요.",
+                )
+            ]
+            assert len(basic) == 2
+            return json.dumps({"checks": basic})
+        return json.dumps({"summary": "환자가 두통을 호소합니다.", "summary_turn": "0"})
+
+    engine._llm._local_request = AsyncMock(side_effect=respond)
     backend.service.rag = engine
+    predict = backend.service.classifier.predict = Mock(
+        side_effect=AssertionError("Advice must not call the display classifier")
+    )
     response = backend.client.post(
         "/api/v1/rag/recommend",
         json={"conversation": [{"id": "0", "speaker": "caller", "text": "머리가 아파요."}]},
     )
+    predict.assert_not_called()
     body = response.json()
     assert body["summary"] == "환자가 두통을 호소합니다."
     assert body["summary_provider"] == "llm"
+    assert [item["field"] for item in body["advice"]] == [
+        "symptom_detail:headache",
+        "symptom_onset",
+    ]
     assert body["questions"][0]["selection_origin"] == "developer_rule"
     assert "urgency" not in body and "manual_urgency" not in body
-    assert engine._llm._local_request.await_count == 1
+    assert engine._llm._local_request.await_count == 2
+    turns = [caller("토했어요.")]
+    preview = engine.preview_advice(turns, engine.recommend(turns))
+    assert preview[0].field == "symptom_detail:nausea_vomiting"
 
 
 def test_rag_503_after_finish_preserves_transcription_and_questions(backend, engine):
@@ -683,6 +724,7 @@ def test_rag_503_after_finish_preserves_transcription_and_questions(backend, eng
 
     engine._llm = SimpleNamespace(
         extract_answers=AsyncMock(side_effect=lambda state, turns: state),
+        generate_advice=AsyncMock(return_value=[0]),
         summarize=summarize,
         close=AsyncMock(),
     )
@@ -705,8 +747,10 @@ def test_rag_503_after_finish_preserves_transcription_and_questions(backend, eng
         assert completed["data"]["rag"]["summary_provider"] == "unavailable"
         assert completed["data"]["rag"]["llm_error_code"] == "UPSTREAM_UNAVAILABLE"
         assert completed["data"]["rag"]["questions"]
+        assert completed["data"]["rag"]["advice"] == initial["data"]["rag"]["advice"]
         assert socket.receive_json()["type"] == "finished"
     assert len(calls) == 1
+    assert engine._llm.generate_advice.await_count == 1
 
 
 def test_llm_summary_keeps_manual_safety_alerts(engine):
@@ -729,6 +773,7 @@ def test_voice_completion_uses_llm_summary(backend, engine):
 
     engine._llm = SimpleNamespace(
         extract_answers=AsyncMock(side_effect=lambda state, turns: state),
+        generate_advice=AsyncMock(return_value=[0]),
         summarize=AsyncMock(
             return_value={
                 "llm_status": "completed",

@@ -38,14 +38,14 @@ docker push $imageRef
 
 gcloud run deploy $service --image $imageRef --project $projectId --region $region `
   --port 8080 --execution-environment gen2 --no-use-http2 `
-  --cpu 4 --memory 8Gi --concurrency 1 --min 0 --max 1 --cpu-throttling `
+  --cpu 4 --memory 8Gi --concurrency 3 --min 0 --max 2 --cpu-throttling `
   --set-env-vars 'REALTIME_ANALYSIS_TIMEOUT_SECONDS=60,REALTIME_ANALYSIS_MIN_INTERVAL_SECONDS=20' `
   --timeout 900s --cpu-boost --invoker-iam-check --no-allow-unauthenticated
 ```
 
 현재 소스로 빌드한 `emergency-backend:cloud-run-local` 이미지가 이미 있으면 `docker tag emergency-backend:cloud-run-local $imageRef`로 배포용 태그를 붙인 뒤 `docker push`부터 실행할 수 있다.
 
-4 vCPU와 8 GiB는 모델 여러 개를 함께 실행하기 위한 시작값이다. 인스턴스당 요청 하나로 시작해 실제 통화 길이의 테스트에서 전사 지연과 메모리를 확인한다. Cloud Run WebSocket 연결도 요청 제한 시간의 적용을 받아 위 설정에서는 15분 후 종료된다. 녹음 자체는 앱 설정에 따라 최대 10분이다. 파일 업로드 한도는 Cloud Run의 HTTP/1 요청 제한 32 MiB 안에 multipart 헤더도 들어가도록 30 MiB로 설정했다. 첫 요청에서는 새 인스턴스가 시작되면서 모델 로딩 시간이 추가될 수 있다. [WebSocket 문서](https://docs.cloud.google.com/run/docs/triggering/websockets) · [요청 제한](https://docs.cloud.google.com/run/quotas#networking_limits)
+4 vCPU와 8 GiB는 모델 여러 개를 함께 실행하기 위한 시작값이다. 인스턴스당 요청을 최대 3건 받아 파일 분석이나 실시간 녹음 중에도 로그인과 상태 확인을 처리할 여유를 둔다. 트래픽이 늘면 Cloud Run은 인스턴스를 최대 2개까지 실행한다. 실제 통화 길이의 테스트에서 전사 지연과 메모리를 확인한다. Cloud Run WebSocket 연결도 요청 제한 시간의 적용을 받아 위 설정에서는 15분 후 종료된다. 녹음 자체는 앱 설정에 따라 최대 10분이다. 파일 업로드 한도는 Cloud Run의 HTTP/1 요청 제한 32 MiB 안에 multipart 헤더도 들어가도록 30 MiB로 설정했다. 첫 요청에서는 새 인스턴스가 시작되면서 모델 로딩 시간이 추가될 수 있다. [WebSocket 문서](https://docs.cloud.google.com/run/docs/triggering/websockets) · [요청 제한](https://docs.cloud.google.com/run/quotas#networking_limits)
 
 ## 2. 인증된 요청으로 확인
 

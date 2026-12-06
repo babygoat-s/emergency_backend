@@ -11,6 +11,7 @@ from app.audio import BYTES_PER_SECOND, AudioInput
 from app.errors import ServiceError
 from app.models.wav2vec2_speakers import MAX_OPERATOR_SAMPLE_SECONDS, MIN_OPERATOR_SPEECH_SECONDS
 from app.providers.whisper import WhisperTranscriber
+from app.rag.question_bank import SYMPTOM_PRESENCE
 from app.recognition_quality import (
     REVIEW_FAILED,
     REVIEW_WARNING,
@@ -625,6 +626,12 @@ class RealtimeSession:
             result.symptom_provider = classified.symptom_provider
             if result.analysis is not None:
                 result.analysis.symptoms = classified.symptoms
+            if result.rag and result.rag.advice and classified.symptoms:
+                classified_fields = {
+                    f"{SYMPTOM_PRESENCE}{symptom.code}" for symptom in classified.symptoms
+                }
+                advice = [item for item in result.rag.advice if item.field not in classified_fields]
+                result.rag = result.rag.model_copy(update={"advice": advice})
 
     async def process_live_speakers(self):
         while (audio := await self.speaker_queue.get()) is not None:

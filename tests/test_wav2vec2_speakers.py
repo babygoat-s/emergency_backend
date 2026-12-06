@@ -85,9 +85,12 @@ def test_failed_checkpoint_is_not_reloaded_for_every_audio_window(settings, monk
     ("label", "confidence", "similarity", "seconds", "expected"),
     [
         (1, 0.99, 0.95, 2, OPERATOR),
-        (1, 0.99, 0.86, 2, CALLER),
+        (1, 0.99, 0.86, 2, ("unknown", "unknown")),
+        (1, 0.99, 0.67, 2, CALLER),
         (1, 0.99, 0.95, 1, CALLER),
         (1, 0.60, 0.80, 2, ("unknown", "unknown")),
+        (0, 0.99, 0.90, 2, OPERATOR),
+        (0, 0.99, 0.81, 2, ("unknown", "unknown")),
         (0, 0.99, 0.65, 2, ("unknown", "unknown")),
     ],
 )

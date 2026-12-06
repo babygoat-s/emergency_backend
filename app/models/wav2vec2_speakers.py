@@ -195,21 +195,23 @@ class Wav2Vec2Diarizer:
     def _role(self, label, confidence, similarity, samples, reference):
         roles = self.settings.speaker_class_roles
         role = roles[label] if confidence >= MIN_CONFIDENCE else "unknown"
-        if reference is not None and samples >= MIN_MATCH_SAMPLES:
-            threshold = reference.match_threshold
-            # Require a stronger match to override a confident caller prediction.
-            if similarity >= threshold + (0.03 if role == "caller" else 0):
-                operator_id = (
-                    f"speaker_{roles.index('operator')}"
-                    if "operator" in roles
-                    else "speaker_operator"
-                )
-                return operator_id, "operator"
-            if similarity < threshold - 0.10 and role == "operator":
-                return "unknown", "unknown"
-        return (
-            (f"speaker_{label}", role) if confidence >= MIN_CONFIDENCE else ("unknown", "unknown")
-        )
+        if reference is None or samples < MIN_MATCH_SAMPLES:
+            return (
+                (f"speaker_{label}", role)
+                if confidence >= MIN_CONFIDENCE
+                else ("unknown", "unknown")
+            )
+
+        threshold = reference.match_threshold
+        # A role prediction alone cannot verify the enrolled speaker's identity.
+        if similarity >= threshold + (0.03 if role == "caller" else 0):
+            operator_id = (
+                f"speaker_{roles.index('operator')}" if "operator" in roles else "speaker_operator"
+            )
+            return operator_id, "operator"
+        if role == "caller" and similarity < threshold - 0.10:
+            return f"speaker_{label}", "caller"
+        return "unknown", "unknown"
 
     def _classify(self, audios, reference):
         import torch

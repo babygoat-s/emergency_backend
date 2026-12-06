@@ -117,11 +117,11 @@ def test_local_llm_receives_original_turn_and_returns_grounded_analysis(monkeypa
         schema = request_body["response_format"]["json_schema"]["schema"]["properties"]
         assert set(schema) == {"summary", "summary_turn"}
         assert "urgency" not in request_body["messages"][0]["content"]
-        assert schema["summary_turn"]["enum"] == [turn.id]
-        assert json.loads(request_body["messages"][1]["content"])["rows"] == [[turn.id, turn.text]]
+        assert schema["summary_turn"]["enum"] == ["0"]
+        assert json.loads(request_body["messages"][1]["content"])["rows"] == [["0", turn.text]]
         content = {
             "summary": summary,
-            "summary_turn": turn.id,
+            "summary_turn": "0",
         }
         return httpx.Response(
             200, json={"choices": [{"message": {"content": json.dumps(content)}}]}

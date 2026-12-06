@@ -389,9 +389,13 @@ class AnalysisService:
                 )
             estimates = []
             if mode != "summary" and result.rag and result.rag.advice_status == "pending":
+                classified_codes = {symptom.code for symptom in result.symptoms}
                 estimates = await self.estimate_question_symptoms(
                     turns, window_cache=estimate_window_cache
                 )
+                estimates = [
+                    estimate for estimate in estimates if estimate.code not in classified_codes
+                ]
             if result.rag is not None:
                 if semantic or self.settings.rag_llm_provider != "disabled":
                     options = {"mode": mode} if mode != "combined" else {}

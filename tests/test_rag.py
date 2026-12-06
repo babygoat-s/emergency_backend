@@ -117,7 +117,7 @@ def test_estimates_are_grounded_questions_without_creating_new_facts(engine):
     assert question.field not in {q.field for q in denied.questions}
 
 
-def test_realtime_advice_uses_only_original_estimates_and_survives_summary(backend, engine):
+def test_realtime_advice_excludes_classified_estimates_and_survives_summary(backend, engine):
     for settings in (backend.service.settings, engine.settings):
         settings.rag_enabled = True
         settings.rag_llm_provider = "openai_compatible"
@@ -134,12 +134,9 @@ def test_realtime_advice_uses_only_original_estimates_and_survives_summary(backe
 
     async def choose(turns, state, estimates, options):
         assert "쓰러지셨어요" in turns[0].text
-        assert [item.code for item in estimates] == ["headache", "dizziness"]
-        assert "symptom_detail:headache" not in options
-        return [
-            list(options).index(field)
-            for field in ("symptom_presence:headache", "symptom_presence:dizziness")
-        ]
+        assert [item.code for item in estimates] == ["dizziness"]
+        assert "symptom_presence:headache" not in options
+        return [list(options).index("symptom_presence:dizziness")]
 
     engine._llm = SimpleNamespace(
         extract_answers=AsyncMock(side_effect=lambda state, turns: state),
@@ -163,12 +160,6 @@ def test_realtime_advice_uses_only_original_estimates_and_survives_summary(backe
         rag = event["data"]["rag"]
         assert rag["advice_status"] == "completed"
         assert rag["advice"] == [
-            {
-                "field": "symptom_presence:headache",
-                "text": "환자에게 두통이 동반되는지 확인하세요.",
-                "examples": [],
-                "suspected_symptom": "두통",
-            },
             {
                 "field": "symptom_presence:dizziness",
                 "text": "환자에게 어지럼이 동반되는지 확인하세요.",
@@ -451,7 +442,7 @@ def test_text_api_keeps_rule_questions_when_summary_is_ungrounded(backend, engin
 
     async def respond(key, system, payload, schema, **kwargs):
         if "checks" in schema["properties"]:
-            assert payload["rows"] == [["unknown", "39도인가요? 환자가 가슴이 아파요."]]
+            assert payload["rows"] == ["39도인가요? 환자가 가슴이 아파요."]
             return '{"checks":[2]}'
         assert payload == {"rows": [["0", "환자가 가슴이 아파요."]]}
         assert set(schema["properties"]) == {"summary", "summary_turn"}
